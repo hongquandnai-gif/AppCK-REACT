@@ -10,7 +10,7 @@ import { DateInput } from '../components/DateInput';
 import { DynamicOhlcChart } from '../components/DynamicOhlcChart';
 import { SymbolSearchInput } from '../components/SymbolSearchInput';
 import { useMarketStream, useSubscribeSymbols } from '../context/MarketStreamContext';
-import { patchOhlcBarsWithTick } from '../utils/livePatch';
+import { patchIntradayWithLiveTick, patchOhlcBarsWithTick } from '../utils/livePatch';
 import {
   ErrorBanner,
   FieldLabel,
@@ -18,6 +18,7 @@ import {
   PrimaryButton,
   SecondaryButton,
   SectionCard,
+  SegmentedControl,
   SubTabs,
   inputCls,
   tableHeadCls,
@@ -224,10 +225,11 @@ export const ChartAnalysisWorkspace: React.FC<Props> = ({ isActive = true }) => 
     setMaSel((prev) => (prev.includes(w) ? prev.filter((x) => x !== w) : [...prev, w]));
   };
 
-  // --- 4.2 Intraday Chart ---
+  // --- 4.2 Intraday Chart & Real Tick-by-Tick Matched Tape ---
   const [inSym, setInSym] = useState('FPT');
   const [inDate, setInDate] = useState(today);
   const [inTf, setInTf] = useState('1');
+  const [intraPane, setIntraPane] = useState<'tape' | 'levels' | 'bars'>('tape');
   const [intraData, setIntraData] = useState<any>(null);
   const [intraLoading, setIntraLoading] = useState(false);
   const [intraError, setIntraError] = useState<string | null>(null);
@@ -251,7 +253,11 @@ export const ChartAnalysisWorkspace: React.FC<Props> = ({ isActive = true }) => 
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status}`);
         }
-        setIntraData(await resp.json());
+        const json = await resp.json();
+        setIntraData(json);
+        if (!silent) {
+          setIntraPane(Array.isArray(json.trades) && json.trades.length > 0 ? 'tape' : 'bars');
+        }
         setIntraError(null);
       } catch (err: any) {
         if (!silent) {
@@ -271,7 +277,7 @@ export const ChartAnalysisWorkspace: React.FC<Props> = ({ isActive = true }) => 
 
   useSubscribeSymbols(
     intraSubSyms,
-    isActive && subTab === 'intraday' && inDate === today && liveAuto && intraSubSyms.length > 0
+    isActive && subTab === 'intraday' && inDate >= today && liveAuto && intraSubSyms.length > 0
   );
 
   useEffect(() => {
@@ -284,31 +290,39 @@ export const ChartAnalysisWorkspace: React.FC<Props> = ({ isActive = true }) => 
     const sym = inSym.trim().toUpperCase();
     const tick = ticks[sym];
     if (!tick) return;
-    setIntraData((prev: any) => {
-      if (!prev || prev.empty || prev.symbol !== sym || !prev.bars?.length) return prev;
-      const tfMinutes = Math.max(1, Number(inTf) || 1);
-      const nextBars = patchOhlcBarsWithTick(prev.bars, tick, {
-        isIntraday: true,
-        tfMinutes,
-        fallbackToDaily: Boolean(prev.fallbackToDaily),
-      });
-      const isWsTick = tick.liveSource === 'SSI_WS';
-      if (nextBars === prev.bars && (!isWsTick || prev.liveWsActive)) return prev;
-      const lastBar = nextBars[nextBars.length - 1];
-      const nextSource =
-        isWsTick && prev.source && !String(prev.source).includes('SSI WS')
-          ? `${prev.source} + SSI WS`
-          : prev.source;
-      return {
-        ...prev,
-        bars: nextBars,
-        resolvedDate: lastBar?.date || prev.resolvedDate,
-        source: nextSource,
-        liveWsActive: isWsTick || prev.liveWsActive,
-        liveTime: tick.time || prev.liveTime,
-      };
-    });
+    const tfMinutes = Math.max(1, Number(inTf) || 1);
+    setIntraData((prev: any) => patchIntradayWithLiveTick(prev, tick, tfMinutes));
   }, [tickVersion, ticks, inSym, inTf, liveAuto, isActive, subTab, inDate, today]);
+
+  const vnPriceTone = useCallback(
+    (px: number | null | undefined, ref?: number | null, ceil?: number | null, floor?: number | null) => {
+      if (px === null || px === undefined || !Number.isFinite(px)) {
+        return 'text-slate-700 dark:text-slate-300';
+      }
+      if (ceil && Math.abs(px - ceil) < 0.005) return 'text-fuchsia-600 dark:text-fuchsia-400';
+      if (floor && Math.abs(px - floor) < 0.005) return 'text-sky-600 dark:text-sky-400';
+      if (ref && ref > 0) {
+        if (px > ref + 0.001) return 'text-emerald-600 dark:text-emerald-400';
+        if (px < ref - 0.001) return 'text-red-600 dark:text-red-400';
+        return 'text-amber-600 dark:text-amber-400';
+      }
+      return 'text-slate-900 dark:text-slate-100';
+    },
+    []
+  );
+
+  const intraHlines = useMemo(() => {
+    const refPx = intraData?.quote?.ref;
+    if (!refPx || !Number.isFinite(refPx) || refPx <= 0 || intraData?.fallbackToDaily) return [];
+    return [
+      {
+        y: refPx,
+        color: '#d97706',
+        dash: 'dot',
+        label: `TC: ${fmtNum(refPx, 2)}`,
+      },
+    ];
+  }, [intraData?.quote?.ref, intraData?.fallbackToDaily]);
 
   const lastIntraSyncRef = useRef(syncVersion.board);
   useEffect(() => {
@@ -670,17 +684,28 @@ export const ChartAnalysisWorkspace: React.FC<Props> = ({ isActive = true }) => 
                     </span>
                   </>
                 )}
-                {intraData.source && (
+                {intraData.tapeSource && (
                   <>
                     <span className="text-slate-300 dark:text-slate-700">·</span>
-                    <span>Nguồn: {intraData.source}</span>
+                    <span>Sổ lệnh: {intraData.tapeSource}</span>
+                  </>
+                )}
+                {intraData.totalTradeCount > 0 && (
+                  <>
+                    <span className="text-slate-300 dark:text-slate-700">·</span>
+                    <span className="tabular-nums">
+                      <strong className="font-mono text-slate-800 dark:text-slate-200">
+                        {fmtInt(intraData.totalTradeCount)}
+                      </strong>{' '}
+                      lệnh khớp
+                    </span>
                   </>
                 )}
                 {intraData.liveWsActive && (
                   <>
                     <span className="text-slate-300 dark:text-slate-700">·</span>
                     <span className="inline-flex items-center gap-1 font-semibold font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                       SSI WS{intraData.liveTime ? ` (${intraData.liveTime})` : ''}
                     </span>
                   </>
@@ -706,58 +731,474 @@ export const ChartAnalysisWorkspace: React.FC<Props> = ({ isActive = true }) => 
                 )}
               </div>
 
+              {intraData.quote && (() => {
+                const q = intraData.quote;
+                const bids: { price: number; vol: number }[] = Array.isArray(q.bids) ? q.bids : [];
+                const asks: { price: number; vol: number }[] = Array.isArray(q.asks) ? q.asks : [];
+                const maxBookVol = Math.max(
+                  1,
+                  ...bids.map((b) => b.vol || 0),
+                  ...asks.map((a) => a.vol || 0)
+                );
+                const hasBook = bids.length > 0 || asks.length > 0;
+
+                return (
+                  <SectionCard className="p-3.5">
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+                      <div className="lg:col-span-3 flex flex-col justify-center">
+                        <div className="flex items-baseline gap-2.5 flex-wrap">
+                          <span
+                            className={`text-[28px] leading-none font-extrabold font-mono tabular-nums tracking-tight ${vnPriceTone(
+                              q.last,
+                              q.ref,
+                              q.ceil,
+                              q.floor
+                            )}`}
+                          >
+                            {fmtNum(q.last, 2)}
+                          </span>
+                          <span
+                            className={`text-[13.5px] font-bold font-mono tabular-nums ${vnPriceTone(
+                              q.last,
+                              q.ref,
+                              q.ceil,
+                              q.floor
+                            )}`}
+                          >
+                            {fmtSigned(q.delta, 2)} ({fmtSigned(q.pct, 2, '%')})
+                          </span>
+                        </div>
+                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] font-mono tabular-nums">
+                          {q.ceil !== null && (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              Trần{' '}
+                              <strong className="text-fuchsia-600 dark:text-fuchsia-400">
+                                {fmtNum(q.ceil, 2)}
+                              </strong>
+                            </span>
+                          )}
+                          {q.ref !== null && (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              TC{' '}
+                              <strong className="text-amber-600 dark:text-amber-400">
+                                {fmtNum(q.ref, 2)}
+                              </strong>
+                            </span>
+                          )}
+                          {q.floor !== null && (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              Sàn{' '}
+                              <strong className="text-sky-600 dark:text-sky-400">
+                                {fmtNum(q.floor, 2)}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-5 grid grid-cols-3 sm:grid-cols-4 gap-x-3 gap-y-2 border-t lg:border-t-0 lg:border-l border-slate-100 dark:border-slate-800 pt-2.5 lg:pt-0 lg:pl-4 text-[12px] tabular-nums">
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Mở cửa</div>
+                          <div
+                            className={`font-mono font-semibold ${vnPriceTone(
+                              q.open,
+                              q.ref,
+                              q.ceil,
+                              q.floor
+                            )}`}
+                          >
+                            {q.open !== null ? fmtNum(q.open, 2) : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Cao nhất</div>
+                          <div
+                            className={`font-mono font-semibold ${vnPriceTone(
+                              q.high,
+                              q.ref,
+                              q.ceil,
+                              q.floor
+                            )}`}
+                          >
+                            {q.high !== null ? fmtNum(q.high, 2) : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Thấp nhất</div>
+                          <div
+                            className={`font-mono font-semibold ${vnPriceTone(
+                              q.low,
+                              q.ref,
+                              q.ceil,
+                              q.floor
+                            )}`}
+                          >
+                            {q.low !== null ? fmtNum(q.low, 2) : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Bình quân</div>
+                          <div
+                            className={`font-mono font-semibold ${vnPriceTone(
+                              q.avg,
+                              q.ref,
+                              q.ceil,
+                              q.floor
+                            )}`}
+                          >
+                            {q.avg !== null ? fmtNum(q.avg, 2) : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Tổng KL</div>
+                          <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                            {fmtInt(q.volume)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">GT Khớp</div>
+                          <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                            {q.valueBil !== null ? `${fmtNum(q.valueBil, 1)} Tỷ` : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">NN Mua</div>
+                          <div className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                            {q.fBuyVol > 0 ? fmtInt(q.fBuyVol) : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">NN Bán</div>
+                          <div className="font-mono font-semibold text-red-600 dark:text-red-400">
+                            {q.fSellVol > 0 ? fmtInt(q.fSellVol) : '—'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-slate-100 dark:border-slate-800 pt-2.5 lg:pt-0 lg:pl-4">
+                        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1.5">
+                          <span>Dư Mua (3 bước)</span>
+                          <span>Dư Bán (3 bước)</span>
+                        </div>
+                        {hasBook ? (
+                          <div className="space-y-1 font-mono text-[12px] tabular-nums">
+                            {[0, 1, 2].map((lvlIdx) => {
+                              const bid = bids[lvlIdx];
+                              const ask = asks[lvlIdx];
+                              const bidW = bid ? Math.min(100, (bid.vol / maxBookVol) * 100) : 0;
+                              const askW = ask ? Math.min(100, (ask.vol / maxBookVol) * 100) : 0;
+                              return (
+                                <div key={lvlIdx} className="grid grid-cols-2 gap-2">
+                                  <div className="relative flex items-center justify-between px-2 py-0.5 rounded bg-slate-50 dark:bg-slate-800/50 overflow-hidden">
+                                    <div
+                                      className="absolute inset-y-0 right-0 bg-emerald-500/15 dark:bg-emerald-500/20 pointer-events-none"
+                                      style={{ width: `${bidW}%` }}
+                                    />
+                                    <span className="relative text-slate-600 dark:text-slate-300">
+                                      {bid ? fmtInt(bid.vol) : '—'}
+                                    </span>
+                                    <span
+                                      className={`relative font-semibold ${vnPriceTone(
+                                        bid?.price,
+                                        q.ref,
+                                        q.ceil,
+                                        q.floor
+                                      )}`}
+                                    >
+                                      {bid ? fmtNum(bid.price, 2) : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="relative flex items-center justify-between px-2 py-0.5 rounded bg-slate-50 dark:bg-slate-800/50 overflow-hidden">
+                                    <div
+                                      className="absolute inset-y-0 left-0 bg-red-500/15 dark:bg-red-500/20 pointer-events-none"
+                                      style={{ width: `${askW}%` }}
+                                    />
+                                    <span
+                                      className={`relative font-semibold ${vnPriceTone(
+                                        ask?.price,
+                                        q.ref,
+                                        q.ceil,
+                                        q.floor
+                                      )}`}
+                                    >
+                                      {ask ? fmtNum(ask.price, 2) : '—'}
+                                    </span>
+                                    <span className="relative text-slate-600 dark:text-slate-300">
+                                      {ask ? fmtInt(ask.vol) : '—'}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="text-[12px] text-slate-400 dark:text-slate-500 py-2">
+                            Chưa có dữ liệu bước giá chờ khớp (ngoài giờ giao dịch hoặc mã chỉ số).
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </SectionCard>
+                );
+              })()}
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
-                <SectionCard className="lg:col-span-4 p-2 overflow-auto max-h-[545px]">
-                  <table className="w-full text-[12px] border-collapse">
-                    <thead className={tableHeadCls}>
-                      <tr className="text-right">
-                        <th className="py-2 px-2 text-left">
-                          {intraData.fallbackToDaily ? 'Ngày' : 'Giờ'}
-                        </th>
-                        <th className="py-2 px-1.5">Open</th>
-                        <th className="py-2 px-1.5">High</th>
-                        <th className="py-2 px-1.5">Low</th>
-                        <th className="py-2 px-1.5">Close</th>
-                        <th className="py-2 px-1.5">%</th>
-                        <th className="py-2 px-2">Volume</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-mono tabular-nums">
-                      {[...intraData.bars].reverse().map((b: any, i: number) => (
-                        <tr key={`${b.time}_${i}`} className={`${tableRowCls} text-right`}>
-                          <td className="py-1.5 px-2 text-left font-semibold text-slate-700 dark:text-slate-300">
-                            {b.time}
-                          </td>
-                          <td className="py-1.5 px-1.5 text-slate-600 dark:text-slate-400">
-                            {fmtNum(b.open, 2)}
-                          </td>
-                          <td className="py-1.5 px-1.5 text-slate-600 dark:text-slate-400">
-                            {fmtNum(b.high, 2)}
-                          </td>
-                          <td className="py-1.5 px-1.5 text-slate-600 dark:text-slate-400">
-                            {fmtNum(b.low, 2)}
-                          </td>
-                          <td className="py-1.5 px-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                            {fmtNum(b.close, 2)}
-                          </td>
-                          <td className={`py-1.5 px-1.5 ${colorSignedClass(b.pct)}`}>
-                            {fmtSigned(b.pct, 2, '%')}
-                          </td>
-                          <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
-                            {fmtInt(b.volume)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <SectionCard className="lg:col-span-5 p-3 flex flex-col">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+                    <SegmentedControl
+                      value={intraPane}
+                      onChange={setIntraPane}
+                      options={[
+                        {
+                          value: 'tape',
+                          label: `Khớp lệnh thực tế${
+                            intraData.trades?.length ? ` (${intraData.trades.length})` : ''
+                          }`,
+                        },
+                        { value: 'levels', label: 'Bước giá' },
+                        { value: 'bars', label: 'Nến theo phút' },
+                      ]}
+                    />
+                  </div>
+
+                  {intraPane === 'tape' && (() => {
+                    const trades: any[] = Array.isArray(intraData.trades) ? intraData.trades : [];
+                    const buyV = Number(intraData.buyActiveVol || 0);
+                    const sellV = Number(intraData.sellActiveVol || 0);
+                    const neuV = Number(intraData.neutralVol || 0);
+                    const totActive = buyV + sellV + neuV;
+                    const buyPct = totActive > 0 ? (buyV / totActive) * 100 : 0;
+                    const sellPct = totActive > 0 ? (sellV / totActive) * 100 : 0;
+                    const q = intraData.quote;
+
+                    return (
+                      <div className="flex flex-col flex-1 min-h-0 mt-2.5">
+                        {totActive > 0 && (
+                          <div className="mb-2.5 space-y-1">
+                            <div className="flex items-center justify-between text-[11.5px] font-mono tabular-nums">
+                              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                Mua chủ động: {buyPct.toFixed(1)}% ({fmtInt(buyV)})
+                              </span>
+                              <span className="text-red-600 dark:text-red-400 font-semibold">
+                                Bán: {sellPct.toFixed(1)}% ({fmtInt(sellV)})
+                              </span>
+                            </div>
+                            <div className="h-2 w-full rounded-full overflow-hidden bg-slate-200 dark:bg-slate-800 flex">
+                              <div
+                                className="bg-emerald-500 transition-all duration-300"
+                                style={{ width: `${buyPct}%` }}
+                              />
+                              <div
+                                className="bg-red-500 transition-all duration-300"
+                                style={{ width: `${sellPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {trades.length > 0 ? (
+                          <div className="overflow-auto max-h-[455px] -mx-1 px-1">
+                            <table className="w-full text-[12px] border-collapse">
+                              <thead className={`${tableHeadCls} sticky top-0 z-10`}>
+                                <tr className="text-right">
+                                  <th className="py-2 px-2 text-left">Thời gian</th>
+                                  <th className="py-2 px-1.5">Giá</th>
+                                  <th className="py-2 px-1.5">+/- (%)</th>
+                                  <th className="py-2 px-1.5">KL Khớp</th>
+                                  <th className="py-2 px-2 text-center">M/B</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-mono tabular-nums">
+                                {trades.map((t: any, idx: number) => {
+                                  const isBuy = t.side === 'B';
+                                  const isSell = t.side === 'S';
+                                  return (
+                                    <tr
+                                      key={`${t.id || t.time}_${idx}`}
+                                      className={`${tableRowCls} text-right ${
+                                        t.source === 'SSI_WS' && idx < 3
+                                          ? 'bg-sky-50/70 dark:bg-sky-950/30'
+                                          : ''
+                                      }`}
+                                    >
+                                      <td className="py-1.5 px-2 text-left text-slate-600 dark:text-slate-300">
+                                        {t.time}
+                                      </td>
+                                      <td
+                                        className={`py-1.5 px-1.5 font-semibold ${vnPriceTone(
+                                          t.price,
+                                          q?.ref,
+                                          q?.ceil,
+                                          q?.floor
+                                        )}`}
+                                      >
+                                        {fmtNum(t.price, 2)}
+                                      </td>
+                                      <td className={`py-1.5 px-1.5 ${colorSignedClass(t.pct)}`}>
+                                        {fmtSigned(t.delta, 2)} ({fmtSigned(t.pct, 2, '%')})
+                                      </td>
+                                      <td className="py-1.5 px-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                                        {fmtInt(t.vol)}
+                                      </td>
+                                      <td className="py-1.5 px-2 text-center font-sans font-bold text-[11px]">
+                                        {isBuy ? (
+                                          <span className="text-emerald-600 dark:text-emerald-400">
+                                            M
+                                          </span>
+                                        ) : isSell ? (
+                                          <span className="text-red-600 dark:text-red-400">B</span>
+                                        ) : (
+                                          <span className="text-amber-600 dark:text-amber-400">
+                                            ATO/C
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <div className="p-4 text-[12.5px] text-slate-500 dark:text-slate-400">
+                            Chưa có sổ lệnh tick-by-tick cho {intraData.symbol} vào ngày{' '}
+                            {intraData.requestedDateDisplay} (áp dụng cho cổ phiếu phiên gần nhất /
+                            trực tiếp). Chuyển sang mục <strong>Nến theo phút</strong> để xem chi
+                            tiết OHLCV.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {intraPane === 'levels' && (() => {
+                    const levels: any[] = Array.isArray(intraData.priceLevels)
+                      ? intraData.priceLevels
+                      : [];
+                    const maxLvlVol = Math.max(1, ...levels.map((l) => l.totalVol || 0));
+                    const totLvlVol = levels.reduce((s, l) => s + (l.totalVol || 0), 0);
+                    const q = intraData.quote;
+
+                    return levels.length > 0 ? (
+                      <div className="overflow-auto max-h-[495px] mt-2.5 -mx-1 px-1">
+                        <table className="w-full text-[12px] border-collapse">
+                          <thead className={`${tableHeadCls} sticky top-0 z-10`}>
+                            <tr className="text-right">
+                              <th className="py-2 px-2 text-left">Mức giá</th>
+                              <th className="py-2 px-2">KL Khớp</th>
+                              <th className="py-2 px-2 text-left w-[42%]">Mua / Bán chủ động</th>
+                              <th className="py-2 px-2">Tỷ trọng</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-mono tabular-nums">
+                            {levels.map((l: any) => {
+                              const barW = Math.min(100, (l.totalVol / maxLvlVol) * 100);
+                              const buyShare = l.totalVol > 0 ? (l.buyVol / l.totalVol) * 100 : 0;
+                              const sellShare = l.totalVol > 0 ? (l.sellVol / l.totalVol) * 100 : 0;
+                              const weight = totLvlVol > 0 ? (l.totalVol / totLvlVol) * 100 : 0;
+                              return (
+                                <tr key={l.price} className={`${tableRowCls} text-right`}>
+                                  <td
+                                    className={`py-1.5 px-2 text-left font-semibold ${vnPriceTone(
+                                      l.price,
+                                      q?.ref,
+                                      q?.ceil,
+                                      q?.floor
+                                    )}`}
+                                  >
+                                    {fmtNum(l.price, 2)}
+                                  </td>
+                                  <td className="py-1.5 px-2 font-semibold text-slate-900 dark:text-slate-100">
+                                    {fmtInt(l.totalVol)}
+                                  </td>
+                                  <td className="py-1.5 px-2">
+                                    <div className="w-full h-2.5 bg-slate-100 dark:bg-slate-800 rounded overflow-hidden">
+                                      <div className="h-full flex" style={{ width: `${barW}%` }}>
+                                        <div
+                                          className="bg-emerald-500 h-full"
+                                          style={{ width: `${buyShare}%` }}
+                                        />
+                                        <div
+                                          className="bg-red-500 h-full"
+                                          style={{ width: `${sellShare}%` }}
+                                        />
+                                        <div
+                                          className="bg-amber-400 h-full flex-1"
+                                        />
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="py-1.5 px-2 text-slate-500 dark:text-slate-400">
+                                    {weight.toFixed(1)}%
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="p-4 text-[12.5px] text-slate-500 dark:text-slate-400 mt-2">
+                        Chưa có phân bổ khối lượng theo bước giá cho phiên này.
+                      </div>
+                    );
+                  })()}
+
+                  {intraPane === 'bars' && (
+                    <div className="overflow-auto max-h-[495px] mt-2.5 -mx-1 px-1">
+                      <table className="w-full text-[12px] border-collapse">
+                        <thead className={`${tableHeadCls} sticky top-0 z-10`}>
+                          <tr className="text-right">
+                            <th className="py-2 px-2 text-left">
+                              {intraData.fallbackToDaily ? 'Ngày' : 'Giờ'}
+                            </th>
+                            <th className="py-2 px-1.5">Open</th>
+                            <th className="py-2 px-1.5">High</th>
+                            <th className="py-2 px-1.5">Low</th>
+                            <th className="py-2 px-1.5">Close</th>
+                            <th className="py-2 px-1.5">%</th>
+                            <th className="py-2 px-2">Volume</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-mono tabular-nums">
+                          {[...(intraData.bars || [])].reverse().map((b: any, i: number) => (
+                            <tr key={`${b.time}_${i}`} className={`${tableRowCls} text-right`}>
+                              <td className="py-1.5 px-2 text-left font-semibold text-slate-700 dark:text-slate-300">
+                                {b.time}
+                              </td>
+                              <td className="py-1.5 px-1.5 text-slate-600 dark:text-slate-400">
+                                {fmtNum(b.open, 2)}
+                              </td>
+                              <td className="py-1.5 px-1.5 text-slate-600 dark:text-slate-400">
+                                {fmtNum(b.high, 2)}
+                              </td>
+                              <td className="py-1.5 px-1.5 text-slate-600 dark:text-slate-400">
+                                {fmtNum(b.low, 2)}
+                              </td>
+                              <td className="py-1.5 px-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                                {fmtNum(b.close, 2)}
+                              </td>
+                              <td className={`py-1.5 px-1.5 ${colorSignedClass(b.pct)}`}>
+                                {fmtSigned(b.pct, 2, '%')}
+                              </td>
+                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
+                                {fmtInt(b.volume)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </SectionCard>
 
-                <div className="lg:col-span-8">
+                <div className="lg:col-span-7">
                   <DynamicOhlcChart
                     symbol={intraData.symbol}
-                    bars={intraData.bars}
+                    bars={intraData.bars || []}
                     showVolume
-                    height={460}
+                    hlines={intraHlines}
+                    height={525}
                     uirevision={`intra_${intraData.symbol}_${inTf}_${
                       intraData.fallbackToDaily ? 'd' : 'm'
                     }`}

@@ -1,10 +1,18 @@
+export interface OrderBookLevel {
+  price: number;
+  vol: number;
+}
+
 export interface ParsedSsiPipeTick {
   symbol: string;
-  exchange?: 'HOSE' | 'HNX' | 'UPCOM';
+  exchange?: 'HOSE' | 'HNX' | 'UPCOM' | 'DER';
   last: number;
   open?: number;
   high?: number;
   low?: number;
+  avg?: number;
+  ceil?: number;
+  floor?: number;
   ref: number | null;
   delta: number;
   pct: number;
@@ -16,28 +24,38 @@ export interface ParsedSsiPipeTick {
   fSellVol?: number;
   fSellValBil?: number;
   fCurrentRoom?: number;
+  bids?: OrderBookLevel[];
+  asks?: OrderBookLevel[];
 }
 
-function parseSsiPrice(raw: string | undefined): number | null {
+export function isDerivativeSymbol(sym: string): boolean {
+  const s = String(sym || '').trim().toUpperCase();
+  return /^(41I|41B|VN30F|V100F|GB05F|GB10F)/.test(s);
+}
+
+function parseSsiPrice(raw: string | undefined, isDeriv = false): number | null {
   if (!raw || raw === '') return null;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return null;
+  if (isDeriv) return Number(n.toFixed(3));
   // SSI pipe stream sends equity prices in raw VND (e.g. 45750 -> 45.75 nghìn VNĐ)
   return n >= 500 ? n / 1000 : n;
 }
 
-function parseSsiSignedPrice(raw: string | undefined): number | null {
+function parseSsiSignedPrice(raw: string | undefined, isDeriv = false): number | null {
   if (!raw || raw === '') return null;
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
+  if (isDeriv) return Number(n.toFixed(3));
   return Math.abs(n) >= 50 ? n / 1000 : n;
 }
 
-function parseSsiExchange(raw: string | undefined): 'HOSE' | 'HNX' | 'UPCOM' | undefined {
+function parseSsiExchange(raw: string | undefined): 'HOSE' | 'HNX' | 'UPCOM' | 'DER' | undefined {
   const s = String(raw || '').trim().toUpperCase();
   if (s === 'HOSE' || s === 'HSX') return 'HOSE';
   if (s === 'HNX') return 'HNX';
   if (s === 'UPCOM') return 'UPCOM';
+  if (s === 'DER' || s === 'DVX' || s === 'FU' || s === 'HNXDS') return 'DER';
   return undefined;
 }
 
@@ -51,6 +69,23 @@ function parseNonNegBil(raw: string | undefined): number | undefined {
   if (!raw || raw === '') return undefined;
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Number((n / 1e9).toFixed(4)) : undefined;
+}
+
+function parseOrderLevels(
+  parts: string[],
+  startIdx: number,
+  count: number,
+  isDeriv: boolean
+): OrderBookLevel[] {
+  const out: OrderBookLevel[] = [];
+  for (let i = 0; i < count; i++) {
+    const px = parseSsiPrice(parts[startIdx + i * 2], isDeriv);
+    const vol = parseNonNegInt(parts[startIdx + i * 2 + 1]);
+    if (px !== null && px > 0 && vol !== undefined && vol > 0) {
+      out.push({ price: px, vol });
+    }
+  }
+  return out;
 }
 
 /**
@@ -68,16 +103,21 @@ export function parseSsiPipeTick(message: string): ParsedSsiPipeTick | null {
   const sym = rawSym.replace(/^S#/i, '').trim().toUpperCase();
   if (!sym) return null;
 
-  const last = parseSsiPrice(parts[42]);
+  const exchange = parseSsiExchange(parts[45]);
+  const isDeriv = exchange === 'DER' || isDerivativeSymbol(sym);
+
+  const last = parseSsiPrice(parts[42], isDeriv);
   if (last === null || last <= 0) return null;
 
-  const ref = parseSsiPrice(parts[61]);
-  const high = parseSsiPrice(parts[44]) ?? undefined;
-  const low = parseSsiPrice(parts[46]) ?? undefined;
-  const open = parseSsiPrice(parts[75]) ?? undefined;
-  const exchange = parseSsiExchange(parts[45]);
+  const ref = parseSsiPrice(parts[61], isDeriv);
+  const ceil = parseSsiPrice(parts[59], isDeriv) ?? undefined;
+  const floor = parseSsiPrice(parts[60], isDeriv) ?? undefined;
+  const high = parseSsiPrice(parts[44], isDeriv) ?? undefined;
+  const low = parseSsiPrice(parts[46], isDeriv) ?? undefined;
+  const avg = parseSsiPrice(parts[47], isDeriv) ?? undefined;
+  const open = parseSsiPrice(parts[75], isDeriv) ?? undefined;
 
-  const rawChg = parseSsiSignedPrice(parts[52]);
+  const rawChg = parseSsiSignedPrice(parts[52], isDeriv);
   const delta =
     rawChg !== null ? rawChg : ref && ref > 0 ? Number((last - ref).toFixed(4)) : 0;
 
@@ -99,7 +139,7 @@ export function parseSsiPipeTick(message: string): ParsedSsiPipeTick | null {
     Number.isFinite(rawValVnd) && rawValVnd > 0
       ? Number((rawValVnd / 1e9).toFixed(3))
       : volume > 0
-      ? Number(((last * volume) / 1e6).toFixed(3))
+      ? Number(((last * volume * (isDeriv ? 100_000 : 1_000)) / 1e9).toFixed(3))
       : undefined;
 
   const fBuyVol = parseNonNegInt(parts[48]);
@@ -108,13 +148,19 @@ export function parseSsiPipeTick(message: string): ParsedSsiPipeTick | null {
   const fSellValBil = parseNonNegBil(parts[51]);
   const fCurrentRoom = parseNonNegInt(parts[65]);
 
+  const bids = parseOrderLevels(parts, 2, 3, isDeriv);
+  const asks = parseOrderLevels(parts, 22, 3, isDeriv);
+
   return {
     symbol: sym,
-    exchange,
+    exchange: exchange ?? (isDeriv ? 'DER' : undefined),
     last,
     open,
     high,
     low,
+    avg,
+    ceil,
+    floor,
     ref,
     delta,
     pct,
@@ -126,5 +172,7 @@ export function parseSsiPipeTick(message: string): ParsedSsiPipeTick | null {
     fSellVol,
     fSellValBil,
     fCurrentRoom,
+    bids: bids.length ? bids : undefined,
+    asks: asks.length ? asks : undefined,
   };
 }

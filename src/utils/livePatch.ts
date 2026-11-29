@@ -1,9 +1,17 @@
+export interface OrderBookLevelDto {
+  price: number;
+  vol: number;
+}
+
 export interface LiveTickDto {
   symbol: string;
   last: number;
   open?: number;
   high?: number;
   low?: number;
+  avg?: number;
+  ceil?: number;
+  floor?: number;
   ref: number | null;
   delta: number;
   pct: number;
@@ -12,8 +20,11 @@ export interface LiveTickDto {
   value_bil?: number;
   time: string;
   tradeDate?: string;
-  exchange?: 'HOSE' | 'HNX' | 'UPCOM';
+  exchange?: 'HOSE' | 'HNX' | 'UPCOM' | 'DER';
   liveSource?: 'SSI_WS' | 'BOARD';
+  side?: 'B' | 'S' | 'M';
+  bids?: OrderBookLevelDto[];
+  asks?: OrderBookLevelDto[];
   fBuyVol?: number;
   fBuyValBil?: number;
   fSellVol?: number;
@@ -928,4 +939,495 @@ export function patchVnIndexImpactWithTicks(
     stocks: sortedStocks,
   };
 }
+
+function sameBookLevels(
+  a?: OrderBookLevelDto[],
+  b?: OrderBookLevelDto[]
+): boolean {
+  const al = a || [];
+  const bl = b || [];
+  if (al.length !== bl.length) return false;
+  for (let i = 0; i < al.length; i++) {
+    if (Math.abs(al[i].price - bl[i].price) >= 1e-6 || al[i].vol !== bl[i].vol) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Patches the Intraday workspace state instantaneously on EVERY real matched tick:
+ * - Prepends a real tick-by-tick trade row (`HH:MM:SS`, price, delta, pct, vol, aggressive side M/B)
+ * - Updates Buy/Sell active volumes and Volume-by-Price profile
+ * - Updates the 3-step Bid/Ask orderbook & live quote snapshot
+ * - Updates the OHLC candlestick bar in-place
+ */
+export function patchIntradayWithLiveTick(
+  prev: any,
+  tick: LiveTickDto | undefined,
+  tfMinutes = 1
+): any {
+  if (!prev || prev.empty || !tick || !Number.isFinite(tick.last) || tick.last <= 0) {
+    return prev;
+  }
+  if (prev.symbol && tick.symbol && prev.symbol !== tick.symbol) {
+    return prev;
+  }
+
+  const nextBars = Array.isArray(prev.bars) && prev.bars.length
+    ? patchOhlcBarsWithTick(prev.bars, tick, {
+        isIntraday: true,
+        tfMinutes: Math.max(1, tfMinutes),
+        fallbackToDaily: Boolean(prev.fallbackToDaily),
+      })
+    : prev.bars;
+
+  const prevQuote = prev.quote || null;
+  const refPx = tick.ref && tick.ref > 0 ? tick.ref : prevQuote?.ref ?? null;
+  const nextLast = Number(tick.last.toFixed(2));
+  const nextDelta =
+    refPx && refPx > 0 ? Number((nextLast - refPx).toFixed(2)) : Number((tick.delta ?? 0).toFixed(2));
+  const nextPct =
+    refPx && refPx > 0
+      ? Number((((nextLast - refPx) / refPx) * 100).toFixed(2))
+      : Number((tick.pct ?? 0).toFixed(2));
+  const prevVol = prevQuote?.volume || 0;
+  const nextVol = Math.max(prevVol, Math.round(tick.volume || 0));
+  const nextBids = tick.bids?.length ? tick.bids : prevQuote?.bids || [];
+  const nextAsks = tick.asks?.length ? tick.asks : prevQuote?.asks || [];
+  const nextHigh = Math.max(prevQuote?.high || 0, tick.high || 0, nextLast) || null;
+  const nextLowCandidate = Math.min(
+    prevQuote?.low && prevQuote.low > 0 ? prevQuote.low : Number.POSITIVE_INFINITY,
+    tick.low && tick.low > 0 ? tick.low : Number.POSITIVE_INFINITY,
+    nextLast
+  );
+  const nextLow = Number.isFinite(nextLowCandidate) ? nextLowCandidate : null;
+  const nextAvg = tick.avg && tick.avg > 0 ? Number(tick.avg.toFixed(2)) : prevQuote?.avg ?? null;
+  const nextCeil = tick.ceil && tick.ceil > 0 ? Number(tick.ceil.toFixed(2)) : prevQuote?.ceil ?? null;
+  const nextFloor =
+    tick.floor && tick.floor > 0 ? Number(tick.floor.toFixed(2)) : prevQuote?.floor ?? null;
+  const nextOpen = tick.open && tick.open > 0 ? Number(tick.open.toFixed(2)) : prevQuote?.open ?? null;
+  const nextFBuy = Math.max(prevQuote?.fBuyVol || 0, Math.round(tick.fBuyVol || 0));
+  const nextFSell = Math.max(prevQuote?.fSellVol || 0, Math.round(tick.fSellVol || 0));
+  const nextFRoom = tick.fCurrentRoom ?? prevQuote?.fRoom ?? null;
+  const nextValBil =
+    tick.value_bil && tick.value_bil > 0
+      ? Number(tick.value_bil.toFixed(3))
+      : prevQuote?.valueBil ?? null;
+
+  const quoteChanged =
+    !prevQuote ||
+    Math.abs((prevQuote.last ?? 0) - nextLast) >= 1e-6 ||
+    prevVol !== nextVol ||
+    prevQuote.fBuyVol !== nextFBuy ||
+    prevQuote.fSellVol !== nextFSell ||
+    !sameBookLevels(prevQuote.bids, nextBids) ||
+    !sameBookLevels(prevQuote.asks, nextAsks);
+
+  const nextQuote = quoteChanged
+    ? {
+        symbol: prev.symbol || tick.symbol,
+        last: nextLast,
+        ref: refPx,
+        ceil: nextCeil,
+        floor: nextFloor,
+        open: nextOpen,
+        high: nextHigh,
+        low: nextLow,
+        avg: nextAvg,
+        delta: nextDelta,
+        pct: nextPct,
+        volume: nextVol,
+        valueBil: nextValBil,
+        fBuyVol: nextFBuy,
+        fSellVol: nextFSell,
+        fRoom: nextFRoom,
+        bids: nextBids,
+        asks: nextAsks,
+        source: tick.liveSource === 'SSI_WS' ? 'SSI WS' : prevQuote?.source || 'Live',
+      }
+    : prevQuote;
+
+  // Real-time tick-by-tick trade append
+  const prevTrades: any[] = Array.isArray(prev.trades) ? prev.trades : [];
+  const head = prevTrades[0];
+  let tradeVol = 0;
+  if (tick.lastVol && tick.lastVol > 0) {
+    tradeVol = Math.round(tick.lastVol);
+  } else if (nextVol > prevVol) {
+    tradeVol = nextVol - prevVol;
+  }
+
+  const isDuplicateTrade =
+    head &&
+    head.time === tick.time &&
+    Math.abs(head.price - nextLast) < 1e-6 &&
+    head.vol === tradeVol &&
+    head.cumVol === nextVol;
+
+  const canAppendTrade =
+    tick.liveSource === 'SSI_WS' &&
+    tradeVol > 0 &&
+    !isDuplicateTrade &&
+    (!head || nextVol > (head.cumVol || 0) || tick.time > (head.time || ''));
+
+  let nextTrades = prevTrades;
+  let nextTotalTradeCount = prev.totalTradeCount || prevTrades.length;
+  let nextBuyActiveVol = prev.buyActiveVol || 0;
+  let nextSellActiveVol = prev.sellActiveVol || 0;
+  let nextNeutralVol = prev.neutralVol || 0;
+  let nextPriceLevels: any[] = Array.isArray(prev.priceLevels) ? prev.priceLevels : [];
+
+  if (canAppendTrade) {
+    let side: 'B' | 'S' | 'M' = tick.side || 'M';
+    if (side === 'M') {
+      const topAsk = nextAsks[0]?.price;
+      const topBid = nextBids[0]?.price;
+      if (topAsk && nextLast >= topAsk - 1e-6) side = 'B';
+      else if (topBid && nextLast <= topBid + 1e-6) side = 'S';
+    }
+
+    const newTrade = {
+      id: `ws_${tick.time}_${nextVol}_${nextLast}`,
+      time: tick.time || '',
+      price: nextLast,
+      delta: nextDelta,
+      pct: nextPct,
+      vol: tradeVol,
+      cumVol: nextVol,
+      side,
+      source: 'SSI_WS',
+    };
+    nextTrades = [newTrade, ...prevTrades].slice(0, 350);
+    nextTotalTradeCount += 1;
+    if (side === 'B') nextBuyActiveVol += tradeVol;
+    else if (side === 'S') nextSellActiveVol += tradeVol;
+    else nextNeutralVol += tradeVol;
+
+    const lvlMap = new Map<number, any>();
+    for (const lvl of nextPriceLevels) {
+      lvlMap.set(lvl.price, { ...lvl });
+    }
+    const existing = lvlMap.get(nextLast) || {
+      price: nextLast,
+      totalVol: 0,
+      buyVol: 0,
+      sellVol: 0,
+      neutralVol: 0,
+    };
+    existing.totalVol += tradeVol;
+    if (side === 'B') existing.buyVol += tradeVol;
+    else if (side === 'S') existing.sellVol += tradeVol;
+    else existing.neutralVol += tradeVol;
+    lvlMap.set(nextLast, existing);
+    nextPriceLevels = [...lvlMap.values()].sort((a, b) => b.price - a.price);
+  }
+
+  const isWsTick = tick.liveSource === 'SSI_WS';
+  if (
+    nextBars === prev.bars &&
+    !quoteChanged &&
+    !canAppendTrade &&
+    (!isWsTick || prev.liveWsActive)
+  ) {
+    return prev;
+  }
+
+  const lastBar = Array.isArray(nextBars) && nextBars.length ? nextBars[nextBars.length - 1] : null;
+  const nextSource =
+    isWsTick && prev.source && !String(prev.source).includes('SSI WS')
+      ? `${prev.source} + SSI WS`
+      : prev.source;
+  const nextTapeSource =
+    isWsTick && prev.tapeSource && !String(prev.tapeSource).includes('SSI WS')
+      ? `${prev.tapeSource} + SSI WS`
+      : prev.tapeSource;
+
+  return {
+    ...prev,
+    bars: nextBars,
+    quote: nextQuote,
+    trades: nextTrades,
+    totalTradeCount: nextTotalTradeCount,
+    buyActiveVol: nextBuyActiveVol,
+    sellActiveVol: nextSellActiveVol,
+    neutralVol: nextNeutralVol,
+    priceLevels: nextPriceLevels,
+    resolvedDate: lastBar?.date || prev.resolvedDate,
+    source: nextSource,
+    tapeSource: nextTapeSource,
+    liveWsActive: isWsTick || prev.liveWsActive,
+    liveTime: tick.time || prev.liveTime,
+  };
+}
+
+/**
+ * Patches the Derivatives Overview contract board in-place from live SSI WS ticks
+ * for both futures contracts (41I1GC000, etc.) and underlyings (VN30, VN100),
+ * dynamically recomputing live Basis (`contract.close - underlying.close`).
+ */
+export function patchDerivativesOverviewWithTicks(
+  overview: any,
+  ticks: Record<string, LiveTickDto>
+): any {
+  if (!overview || !Array.isArray(overview.contracts) || !overview.contracts.length) {
+    return overview;
+  }
+
+  let changed = false;
+  let hasSsiWs = Boolean(overview.liveWsActive);
+  let latestTime = overview.liveTime || '';
+
+  const nextUnderlyings = {
+    VN30: overview.underlyings?.VN30 ? { ...overview.underlyings.VN30 } : null,
+    VN100: overview.underlyings?.VN100 ? { ...overview.underlyings.VN100 } : null,
+  };
+
+  for (const key of ['VN30', 'VN100'] as const) {
+    const ut = ticks[key];
+    const cur = nextUnderlyings[key];
+    if (ut && Number.isFinite(ut.last) && ut.last > 0 && cur) {
+      if (ut.liveSource === 'SSI_WS') hasSsiWs = true;
+      const nextClose = Number(ut.last.toFixed(2));
+      const nextDelta = Number(ut.delta.toFixed(2));
+      const nextPct = Number(ut.pct.toFixed(2));
+      if (Math.abs(cur.close - nextClose) >= 1e-6 || Math.abs(cur.delta - nextDelta) >= 1e-6) {
+        changed = true;
+        if (ut.time && ut.time > latestTime) latestTime = ut.time;
+        nextUnderlyings[key] = {
+          ...cur,
+          close: nextClose,
+          delta: nextDelta,
+          pct: nextPct,
+        };
+      }
+    }
+  }
+
+  const nextContracts = overview.contracts.map((c: any) => {
+    const tick = ticks[c.code];
+    const uPx =
+      c.underlyingSymbol === 'VN30'
+        ? nextUnderlyings.VN30?.close ?? c.underlyingPrice
+        : c.underlyingSymbol === 'VN100'
+        ? nextUnderlyings.VN100?.close ?? c.underlyingPrice
+        : c.underlyingPrice;
+
+    const hasValidTick = tick && Number.isFinite(tick.last) && tick.last > 0;
+    if (hasValidTick && tick.liveSource === 'SSI_WS') hasSsiWs = true;
+
+    const nextClose = hasValidTick ? Number(tick.last.toFixed(2)) : c.close;
+    const nextRef =
+      hasValidTick && tick.ref && tick.ref > 0 ? Number(tick.ref.toFixed(2)) : c.ref;
+    const nextDelta = hasValidTick
+      ? nextRef > 0
+        ? Number((nextClose - nextRef).toFixed(2))
+        : Number(tick.delta.toFixed(2))
+      : c.delta;
+    const nextPct = hasValidTick
+      ? nextRef > 0
+        ? Number(((nextDelta / nextRef) * 100).toFixed(2))
+        : Number(tick.pct.toFixed(2))
+      : c.pct;
+    const nextVol = hasValidTick ? Math.max(c.volume || 0, Math.round(tick.volume || 0)) : c.volume;
+    const nextHigh = hasValidTick ? Math.max(c.high || 0, tick.high || 0, nextClose) : c.high;
+    const nextLow = hasValidTick
+      ? Math.min(
+          c.low > 0 ? c.low : Number.POSITIVE_INFINITY,
+          tick.low && tick.low > 0 ? tick.low : Number.POSITIVE_INFINITY,
+          nextClose
+        )
+      : c.low;
+    const nextBids = hasValidTick && tick.bids?.length ? tick.bids : c.bids || [];
+    const nextAsks = hasValidTick && tick.asks?.length ? tick.asks : c.asks || [];
+    const nextBasis =
+      uPx !== null && nextClose > 0 ? Number((nextClose - uPx).toFixed(2)) : c.basis;
+    const nextBasisPct =
+      nextBasis !== null && uPx && uPx > 0
+        ? Number(((nextBasis / uPx) * 100).toFixed(2))
+        : c.basisPct;
+
+    const rowChanged =
+      Math.abs((c.close ?? 0) - nextClose) >= 1e-6 ||
+      (c.volume ?? 0) !== nextVol ||
+      (c.basis ?? null) !== nextBasis ||
+      (c.underlyingPrice ?? null) !== uPx ||
+      !sameBookLevels(c.bids, nextBids) ||
+      !sameBookLevels(c.asks, nextAsks);
+
+    if (!rowChanged) return c;
+    changed = true;
+    if (hasValidTick && tick.time && tick.time > latestTime) latestTime = tick.time;
+
+    return {
+      ...c,
+      close: nextClose,
+      ref: nextRef,
+      open: hasValidTick && tick.open && tick.open > 0 ? Number(tick.open.toFixed(2)) : c.open,
+      high: nextHigh,
+      low: Number.isFinite(nextLow) ? nextLow : c.low,
+      delta: nextDelta,
+      pct: nextPct,
+      volume: nextVol,
+      underlyingPrice: uPx,
+      basis: nextBasis,
+      basisPct: nextBasisPct,
+      ceil: hasValidTick && tick.ceil ? tick.ceil : c.ceil ?? null,
+      floor: hasValidTick && tick.floor ? tick.floor : c.floor ?? null,
+      avg: hasValidTick && tick.avg ? tick.avg : c.avg ?? null,
+      bids: nextBids,
+      asks: nextAsks,
+      liveWsActive: hasValidTick && tick.liveSource === 'SSI_WS' ? true : c.liveWsActive,
+      liveTime: hasValidTick && tick.time ? tick.time : c.liveTime,
+    };
+  });
+
+  if (!changed) return overview;
+
+  return {
+    ...overview,
+    liveWsActive: hasSsiWs,
+    liveTime: latestTime || overview.liveTime,
+    source:
+      hasSsiWs && overview.source && !String(overview.source).includes('SSI WS')
+        ? `${overview.source} + SSI WS`
+        : overview.source,
+    underlyings: nextUnderlyings,
+    contracts: nextContracts,
+    totals: {
+      ...(overview.totals || {}),
+      totalVolume: nextContracts.reduce((s: number, c: any) => s + (c.volume || 0), 0),
+    },
+  };
+}
+
+/**
+ * Patches the selected Derivative contract chart, live orderbook, and tick-by-tick trade tape.
+ */
+export function patchDerivativeContractWithTick(
+  prev: any,
+  tick: LiveTickDto | undefined
+): any {
+  if (!prev || !tick || !Number.isFinite(tick.last) || tick.last <= 0) return prev;
+  if (prev.code && tick.symbol && prev.code !== tick.symbol) return prev;
+
+  const isDaily = Boolean(prev.isDaily);
+  const tfMinutes = isDaily ? 1440 : Math.max(1, Number(prev.tf) || 5);
+  const nextBars = Array.isArray(prev.bars) && prev.bars.length
+    ? patchOhlcBarsWithTick(prev.bars, tick, {
+        isIntraday: !isDaily,
+        tfMinutes,
+        activeMas: isDaily ? [10, 20, 50] : undefined,
+        showMaVol: isDaily,
+      })
+    : prev.bars;
+
+  const prevQ = prev.liveQuote || null;
+  const nextLast = Number(tick.last.toFixed(2));
+  const refPx = tick.ref && tick.ref > 0 ? tick.ref : prevQ?.ref ?? null;
+  const nextDelta =
+    refPx && refPx > 0 ? Number((nextLast - refPx).toFixed(2)) : Number((tick.delta ?? 0).toFixed(2));
+  const nextPct =
+    refPx && refPx > 0
+      ? Number((((nextLast - refPx) / refPx) * 100).toFixed(2))
+      : Number((tick.pct ?? 0).toFixed(2));
+  const prevVol = prevQ?.volume || 0;
+  const nextVol = Math.max(prevVol, Math.round(tick.volume || 0));
+  const nextBids = tick.bids?.length ? tick.bids : prevQ?.bids || [];
+  const nextAsks = tick.asks?.length ? tick.asks : prevQ?.asks || [];
+
+  const quoteChanged =
+    !prevQ ||
+    Math.abs((prevQ.last ?? 0) - nextLast) >= 1e-6 ||
+    prevVol !== nextVol ||
+    !sameBookLevels(prevQ.bids, nextBids) ||
+    !sameBookLevels(prevQ.asks, nextAsks);
+
+  const nextLiveQuote = quoteChanged
+    ? {
+        last: nextLast,
+        ref: refPx,
+        ceil: tick.ceil ?? prevQ?.ceil ?? null,
+        floor: tick.floor ?? prevQ?.floor ?? null,
+        open: tick.open ?? prevQ?.open ?? null,
+        high: Math.max(prevQ?.high || 0, tick.high || 0, nextLast) || null,
+        low:
+          Math.min(
+            prevQ?.low && prevQ.low > 0 ? prevQ.low : Number.POSITIVE_INFINITY,
+            tick.low && tick.low > 0 ? tick.low : Number.POSITIVE_INFINITY,
+            nextLast
+          ) || null,
+        avg: tick.avg ?? prevQ?.avg ?? null,
+        delta: nextDelta,
+        pct: nextPct,
+        volume: nextVol,
+        bids: nextBids,
+        asks: nextAsks,
+        time: tick.time || prevQ?.time || null,
+      }
+    : prevQ;
+
+  const prevTrades: any[] = Array.isArray(prev.trades) ? prev.trades : [];
+  const head = prevTrades[0];
+  let tradeVol = 0;
+  if (tick.lastVol && tick.lastVol > 0) tradeVol = Math.round(tick.lastVol);
+  else if (nextVol > prevVol) tradeVol = nextVol - prevVol;
+
+  const isDup =
+    head &&
+    head.time === tick.time &&
+    Math.abs(head.price - nextLast) < 1e-6 &&
+    head.vol === tradeVol &&
+    head.cumVol === nextVol;
+
+  const canAppend =
+    tick.liveSource === 'SSI_WS' &&
+    tradeVol > 0 &&
+    !isDup &&
+    (!head || nextVol > (head.cumVol || 0) || tick.time > (head.time || ''));
+
+  let nextTrades = prevTrades;
+  if (canAppend) {
+    let side: 'B' | 'S' | 'M' = tick.side || 'M';
+    if (side === 'M') {
+      const topAsk = nextAsks[0]?.price;
+      const topBid = nextBids[0]?.price;
+      if (topAsk && nextLast >= topAsk - 1e-6) side = 'B';
+      else if (topBid && nextLast <= topBid + 1e-6) side = 'S';
+    }
+    nextTrades = [
+      {
+        id: `ws_${tick.time}_${nextVol}_${nextLast}`,
+        time: tick.time || '',
+        price: nextLast,
+        delta: nextDelta,
+        pct: nextPct,
+        vol: tradeVol,
+        cumVol: nextVol,
+        side,
+        source: 'SSI_WS',
+      },
+      ...prevTrades,
+    ].slice(0, 250);
+  }
+
+  const isWsTick = tick.liveSource === 'SSI_WS';
+  if (nextBars === prev.bars && !quoteChanged && !canAppend && (!isWsTick || prev.liveWsActive)) {
+    return prev;
+  }
+
+  return {
+    ...prev,
+    bars: nextBars,
+    liveQuote: nextLiveQuote,
+    trades: nextTrades,
+    liveWsActive: isWsTick || prev.liveWsActive,
+    liveTime: tick.time || prev.liveTime,
+    source:
+      isWsTick && prev.source && !String(prev.source).includes('SSI WS')
+        ? `${prev.source} + SSI WS`
+        : prev.source,
+  };
+}
+
 

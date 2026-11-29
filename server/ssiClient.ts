@@ -10,9 +10,14 @@ import {
   selectCatalogSymbols,
   type ClassifiedStockMeta,
 } from './ssiClassifier.ts';
-import { parseSsiPipeTick } from './ssiPipeParser.ts';
+import {
+  isDerivativeSymbol,
+  parseSsiPipeTick,
+  type OrderBookLevel,
+} from './ssiPipeParser.ts';
 
-export { buildIndustryMapFromCatalog, selectCatalogSymbols };
+export { buildIndustryMapFromCatalog, isDerivativeSymbol, selectCatalogSymbols };
+export type { OrderBookLevel };
 
 export type DataSource = 'SSI' | 'VNDirect' | 'Fallback';
 
@@ -37,12 +42,142 @@ export interface OhlcvFetchResult {
   source: 'SSI' | 'VNDirect';
 }
 
+export interface MatchedTrade {
+  id: string;
+  time: string;
+  price: number;
+  delta: number;
+  pct: number;
+  vol: number;
+  cumVol: number;
+  side: 'B' | 'S' | 'M';
+  source: 'SSI_WS' | 'VPS_TAPE';
+}
+
+export interface PriceVolumeLevel {
+  price: number;
+  totalVol: number;
+  buyVol: number;
+  sellVol: number;
+  neutralVol: number;
+}
+
+export interface RealQuoteSnapshot {
+  symbol: string;
+  last: number;
+  ref: number | null;
+  ceil: number | null;
+  floor: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  avg: number | null;
+  delta: number;
+  pct: number;
+  volume: number;
+  valueBil: number | null;
+  fBuyVol: number;
+  fSellVol: number;
+  fRoom: number | null;
+  bids: OrderBookLevel[];
+  asks: OrderBookLevel[];
+  source: string;
+}
+
+export interface RealMatchedTapeResult {
+  quote: RealQuoteSnapshot | null;
+  trades: MatchedTrade[];
+  totalTradeCount: number;
+  buyActiveVol: number;
+  sellActiveVol: number;
+  neutralVol: number;
+  priceLevels: PriceVolumeLevel[];
+  source: string;
+}
+
+export interface DerivativeContractSummary {
+  code: string;
+  deriCode: string;
+  name: string;
+  group: 'VN30' | 'VN100' | 'TPCP';
+  underlyingSymbol: string;
+  underlyingPrice: number | null;
+  expiryDate: string;
+  expiryDateDisplay: string;
+  daysToExpiry: number | null;
+  date: string;
+  dateDisplay: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  ref: number;
+  delta: number;
+  pct: number;
+  basis: number | null;
+  basisPct: number | null;
+  volume: number;
+  valueBil: number;
+  ptVolume: number;
+  openInterest: number;
+  oiChange: number;
+  fBuyVol: number;
+  fSellVol: number;
+  fNetVol: number;
+  fNetValBil: number;
+  bids?: OrderBookLevel[];
+  asks?: OrderBookLevel[];
+  ceil?: number;
+  floor?: number;
+  liveWsActive?: boolean;
+  liveTime?: string;
+}
+
+export interface DerivativeSessionRow {
+  date: string;
+  dateDisplay: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  delta: number;
+  pct: number;
+  volume: number;
+  valueBil: number;
+  openInterest: number;
+  oiChange: number;
+  fBuyVol: number;
+  fSellVol: number;
+  fNetVol: number;
+}
+
+export interface DerivativesOverviewResult {
+  resolvedDate: string;
+  resolvedDateDisplay: string;
+  source: string;
+  underlyings: {
+    VN30: { close: number; delta: number; pct: number; dateDisplay: string } | null;
+    VN100: { close: number; delta: number; pct: number; dateDisplay: string } | null;
+  };
+  contracts: DerivativeContractSummary[];
+  totals: {
+    totalVolume: number;
+    totalValueBil: number;
+    totalOi: number;
+    totalOiChange: number;
+    totalForeignNetVol: number;
+  };
+}
+
 export interface LiveTick {
   symbol: string;
   last: number;
   open?: number;
   high?: number;
   low?: number;
+  avg?: number;
+  ceil?: number;
+  floor?: number;
   ref: number | null;
   delta: number;
   pct: number;
@@ -51,8 +186,11 @@ export interface LiveTick {
   value_bil?: number;
   time: string;
   tradeDate?: string;
-  exchange?: 'HOSE' | 'HNX' | 'UPCOM';
+  exchange?: 'HOSE' | 'HNX' | 'UPCOM' | 'DER';
   liveSource?: 'SSI_WS' | 'BOARD';
+  side?: 'B' | 'S' | 'M';
+  bids?: OrderBookLevel[];
+  asks?: OrderBookLevel[];
   fBuyVol?: number;
   fBuyValBil?: number;
   fSellVol?: number;
@@ -1078,8 +1216,8 @@ function parseTvPayload(data: any, symbol: string, alreadyInThousands = false): 
   const symU = symbol.toUpperCase();
   const medClose = median(bars.map((b) => b.close));
 
-  if (ALL_INDEX_SYMBOLS.has(symU)) {
-    if (medClose < 50) return [];
+  if (ALL_INDEX_SYMBOLS.has(symU) || isDerivativeSymbol(symU)) {
+    if (ALL_INDEX_SYMBOLS.has(symU) && medClose < 50) return [];
   } else if (!alreadyInThousands && medClose > 1000) {
     for (const b of bars) {
       b.open /= 1000;
@@ -1237,6 +1375,526 @@ export function clearAllCaches() {
   foreignIdxCache.clear();
   foreignStocksCache.clear();
   vnIndexImpactCache = null;
+  realTapeCache.clear();
+  derivativesOverviewCache = null;
+  derivativeSessionsCache.clear();
+}
+
+// ==============================================================================
+// 4.5 REAL-TIME TICK-BY-TICK MATCHED TRADES + 3-STEP ORDERBOOK (VPS + SSI WS)
+// ==============================================================================
+const realTapeCache = new Map<string, { ts: number; data: RealMatchedTapeResult }>();
+
+function parseVpsOrderLevel(raw: unknown): OrderBookLevel | null {
+  if (typeof raw !== 'string' || !raw.includes('|')) return null;
+  const [pxStr, volStr] = raw.split('|');
+  const px = Number(pxStr);
+  const volLots = Number(volStr);
+  if (!Number.isFinite(px) || px <= 0 || !Number.isFinite(volLots) || volLots <= 0) return null;
+  return { price: px, vol: Math.round(volLots * 10) };
+}
+
+export async function fetchRealMatchedTradesAndQuote(
+  symbol: string,
+  forceRefresh = false
+): Promise<RealMatchedTapeResult> {
+  const symU = symbol.toUpperCase().trim();
+  const now = Date.now();
+  const ttl = isVnMarketHours() ? 3_500 : 30_000;
+  if (!forceRefresh) {
+    const hit = realTapeCache.get(symU);
+    if (hit && now - hit.ts < ttl) {
+      return {
+        ...hit.data,
+        trades: hit.data.trades.map((t) => ({ ...t })),
+        priceLevels: hit.data.priceLevels.map((l) => ({ ...l })),
+      };
+    }
+  }
+
+  const empty: RealMatchedTapeResult = {
+    quote: null,
+    trades: [],
+    totalTradeCount: 0,
+    buyActiveVol: 0,
+    sellActiveVol: 0,
+    neutralVol: 0,
+    priceLevels: [],
+    source: '',
+  };
+
+  if (ALL_INDEX_SYMBOLS.has(symU) || isDerivativeSymbol(symU)) {
+    return empty;
+  }
+
+  try {
+    const [tradeResp, quoteResp] = await Promise.all([
+      fetch(`https://bgapidatafeed.vps.com.vn/getliststocktrade/${encodeURIComponent(symU)}`, {
+        headers: VNDIRECT_HEADERS,
+        signal: AbortSignal.timeout(7000),
+      }).catch(() => null),
+      fetch(`https://bgapidatafeed.vps.com.vn/getliststockdata/${encodeURIComponent(symU)}`, {
+        headers: VNDIRECT_HEADERS,
+        signal: AbortSignal.timeout(7000),
+      }).catch(() => null),
+    ]);
+
+    let quote: RealQuoteSnapshot | null = null;
+    if (quoteResp && quoteResp.ok) {
+      const qArr = await quoteResp.json().catch(() => null);
+      const q = Array.isArray(qArr) && qArr.length ? qArr[0] : null;
+      if (q && typeof q === 'object') {
+        const last = Number(q.lastPrice ?? 0);
+        const ref = Number(q.r ?? 0);
+        const ceil = Number(q.c ?? 0);
+        const floor = Number(q.f ?? 0);
+        const open = Number(q.openPrice ?? 0);
+        const high = Number(q.highPrice ?? 0);
+        const low = Number(q.lowPrice ?? 0);
+        const avg = Number(q.avePrice ?? 0);
+        const lot = Number(q.lot ?? 0);
+        const delta = Number(q.ot ?? (ref > 0 && last > 0 ? last - ref : 0));
+        const pct = Number(q.changePc ?? (ref > 0 && last > 0 ? ((last - ref) / ref) * 100 : 0));
+        const bids = [parseVpsOrderLevel(q.g1), parseVpsOrderLevel(q.g2), parseVpsOrderLevel(q.g3)].filter(
+          (x): x is OrderBookLevel => x !== null
+        );
+        const asks = [parseVpsOrderLevel(q.g4), parseVpsOrderLevel(q.g5), parseVpsOrderLevel(q.g6)].filter(
+          (x): x is OrderBookLevel => x !== null
+        );
+        const volume = Number.isFinite(lot) && lot > 0 ? Math.round(lot * 10) : 0;
+        const fBuyVol = Number.isFinite(Number(q.fBVol)) ? Math.round(Number(q.fBVol)) : 0;
+        const fSellVol = Number.isFinite(Number(q.fSVolume)) ? Math.round(Number(q.fSVolume)) : 0;
+        const fRoom = Number.isFinite(Number(q.fRoom)) ? Math.round(Number(q.fRoom)) : null;
+
+        if (last > 0 || ref > 0) {
+          quote = {
+            symbol: symU,
+            last: last > 0 ? last : ref,
+            ref: ref > 0 ? ref : null,
+            ceil: ceil > 0 ? ceil : null,
+            floor: floor > 0 ? floor : null,
+            open: open > 0 ? open : null,
+            high: high > 0 ? high : null,
+            low: low > 0 ? low : null,
+            avg: avg > 0 ? avg : null,
+            delta: Number.isFinite(delta) ? Number(delta.toFixed(2)) : 0,
+            pct: Number.isFinite(pct) ? Number(pct.toFixed(2)) : 0,
+            volume,
+            valueBil:
+              volume > 0 && (avg > 0 || last > 0)
+                ? Number((((avg > 0 ? avg : last) * volume) / 1e6).toFixed(3))
+                : null,
+            fBuyVol,
+            fSellVol,
+            fRoom,
+            bids,
+            asks,
+            source: 'VPS Real-Time',
+          };
+        }
+      }
+    }
+
+    const trades: MatchedTrade[] = [];
+    let buyActiveVol = 0;
+    let sellActiveVol = 0;
+    let neutralVol = 0;
+    let totalTradeCount = 0;
+    const levelMap = new Map<number, PriceVolumeLevel>();
+
+    if (tradeResp && tradeResp.ok) {
+      const text = await tradeResp.text();
+      const rawArr = text.trim().startsWith('[') ? JSON.parse(text) : [];
+      if (Array.isArray(rawArr) && rawArr.length > 0) {
+        totalTradeCount = rawArr.length;
+        for (const item of rawArr) {
+          const price = Number(item.lastPrice ?? 0);
+          const rawVol = Number(item.lastVol ?? item.lv ?? 0);
+          if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(rawVol) || rawVol <= 0) {
+            continue;
+          }
+          const vol = Math.round(rawVol * 10);
+          const rawSide = String(item.side || '').toUpperCase();
+          const side: 'B' | 'S' | 'M' = rawSide === 'B' ? 'B' : rawSide === 'S' ? 'S' : 'M';
+          if (side === 'B') buyActiveVol += vol;
+          else if (side === 'S') sellActiveVol += vol;
+          else neutralVol += vol;
+
+          const pxKey = Number(price.toFixed(2));
+          const lvl = levelMap.get(pxKey) || {
+            price: pxKey,
+            totalVol: 0,
+            buyVol: 0,
+            sellVol: 0,
+            neutralVol: 0,
+          };
+          lvl.totalVol += vol;
+          if (side === 'B') lvl.buyVol += vol;
+          else if (side === 'S') lvl.sellVol += vol;
+          else lvl.neutralVol += vol;
+          levelMap.set(pxKey, lvl);
+        }
+
+        // Return latest 300 real tick-by-tick executions (newest first)
+        const sliceStart = Math.max(0, rawArr.length - 300);
+        for (let i = rawArr.length - 1; i >= sliceStart; i--) {
+          const item = rawArr[i];
+          const price = Number(item.lastPrice ?? 0);
+          const rawVol = Number(item.lastVol ?? item.lv ?? 0);
+          if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(rawVol) || rawVol <= 0) {
+            continue;
+          }
+          const vol = Math.round(rawVol * 10);
+          const cumVol = Number.isFinite(Number(item.totalVol))
+            ? Math.round(Number(item.totalVol) * 10)
+            : 0;
+          const rawSide = String(item.side || '').toUpperCase();
+          const side: 'B' | 'S' | 'M' = rawSide === 'B' ? 'B' : rawSide === 'S' ? 'S' : 'M';
+          const delta = Number(item.change ?? 0);
+          const pct = Number(item.changePc ?? 0);
+          trades.push({
+            id: `${item.sID || item.sequence || item.time || 't'}_${i}`,
+            time: String(item.time || item.timeServer || ''),
+            price: Number(price.toFixed(2)),
+            delta: Number.isFinite(delta) ? Number(delta.toFixed(2)) : 0,
+            pct: Number.isFinite(pct) ? Number(pct.toFixed(2)) : 0,
+            vol,
+            cumVol,
+            side,
+            source: 'VPS_TAPE',
+          });
+        }
+      }
+    }
+
+    const priceLevels = [...levelMap.values()].sort((a, b) => b.price - a.price);
+    const result: RealMatchedTapeResult = {
+      quote,
+      trades,
+      totalTradeCount,
+      buyActiveVol,
+      sellActiveVol,
+      neutralVol,
+      priceLevels,
+      source: trades.length || quote ? 'VPS Real-Time' : '',
+    };
+
+    if (realTapeCache.size > 120) {
+      const firstKey = realTapeCache.keys().next().value;
+      if (firstKey) realTapeCache.delete(firstKey);
+    }
+    if (trades.length || quote) {
+      realTapeCache.set(symU, { ts: now, data: result });
+    }
+    return result;
+  } catch {
+    return empty;
+  }
+}
+
+// ==============================================================================
+// 4.6 VIETNAM DERIVATIVES (FUTURES) OVERVIEW & PER-CONTRACT SESSION HISTORY
+// ==============================================================================
+let derivativesOverviewCache: { ts: number; data: DerivativesOverviewResult } | null = null;
+const derivativeSessionsCache = new Map<string, { ts: number; data: DerivativeSessionRow[] }>();
+
+function classifyDerivativeGroup(code: string, deriCode: string): 'VN30' | 'VN100' | 'TPCP' {
+  const dc = (deriCode || '').toUpperCase();
+  const c = (code || '').toUpperCase();
+  if (dc.startsWith('VN30') || c.startsWith('41I1')) return 'VN30';
+  if (dc.startsWith('V100') || dc.startsWith('VN100') || c.startsWith('41I2')) return 'VN100';
+  return 'TPCP';
+}
+
+function derivSortOrder(deriCode: string, group: 'VN30' | 'VN100' | 'TPCP'): number {
+  const groupBase = group === 'VN30' ? 0 : group === 'VN100' ? 10 : 20;
+  const dc = (deriCode || '').toUpperCase();
+  if (dc.endsWith('1M')) return groupBase + 1;
+  if (dc.endsWith('2M')) return groupBase + 2;
+  if (dc.endsWith('1Q')) return groupBase + 3;
+  if (dc.endsWith('2Q')) return groupBase + 4;
+  if (dc.endsWith('3Q')) return groupBase + 5;
+  return groupBase + 9;
+}
+
+function calcDaysBetween(fromIso: string, toIso: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromIso) || !/^\d{4}-\d{2}-\d{2}$/.test(toIso)) return null;
+  const [y1, m1, d1] = fromIso.split('-').map(Number);
+  const [y2, m2, d2] = toIso.split('-').map(Number);
+  const diffMs = Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1);
+  return Math.round(diffMs / 86_400_000);
+}
+
+export async function fetchDerivativesOverview(
+  forceRefresh = false
+): Promise<DerivativesOverviewResult> {
+  const now = Date.now();
+  const ttl = isVnMarketHours() ? 10_000 : 45_000;
+  if (!forceRefresh && derivativesOverviewCache && now - derivativesOverviewCache.ts < ttl) {
+    return {
+      ...derivativesOverviewCache.data,
+      contracts: derivativesOverviewCache.data.contracts.map((c) => ({ ...c })),
+    };
+  }
+
+  const today = vnTodayStr();
+  const [pricesJson, metaJson, foreignJson, idxJson] = await Promise.all([
+    fetchVndirectJson(
+      'https://api-finfo.vndirect.com.vn/v4/derivative_prices?sort=date:desc&q=type:FU&size=80',
+      10000
+    ),
+    fetchVndirectJson(
+      'https://api-finfo.vndirect.com.vn/v4/derivatives?q=derType:FU~status:LISTED&size=60',
+      10000
+    ),
+    fetchVndirectJson(
+      'https://api-finfo.vndirect.com.vn/v4/foreigns?sort=tradingDate:desc&q=type:FU&size=60',
+      10000
+    ),
+    fetchVndirectJson(
+      'https://api-finfo.vndirect.com.vn/v4/vnmarket_prices?sort=date:desc&q=code:VN30,VN100&size=8',
+      10000
+    ),
+  ]);
+
+  const priceRows: any[] = Array.isArray(pricesJson?.data) ? pricesJson.data : [];
+  const metaRows: any[] = Array.isArray(metaJson?.data) ? metaJson.data : [];
+  const foreignRows: any[] = Array.isArray(foreignJson?.data) ? foreignJson.data : [];
+  const idxRows: any[] = Array.isArray(idxJson?.data) ? idxJson.data : [];
+
+  const metaByCode = new Map<string, any>();
+  for (const m of metaRows) {
+    const code = String(m.code || '').toUpperCase().trim();
+    if (code) metaByCode.set(code, m);
+  }
+
+  const underlyings: DerivativesOverviewResult['underlyings'] = { VN30: null, VN100: null };
+  for (const row of idxRows) {
+    const code = String(row.code || '').toUpperCase();
+    if ((code === 'VN30' || code === 'VN100') && !underlyings[code]) {
+      const close = Number(row.close ?? 0);
+      const delta = Number(row.change ?? 0);
+      const pct = Number(row.pctChange ?? 0);
+      if (close > 0) {
+        const dStr = String(row.date || today);
+        const [y, m, d] = dStr.split('-');
+        underlyings[code] = {
+          close: Number(close.toFixed(2)),
+          delta: Number(delta.toFixed(2)),
+          pct: Number(pct.toFixed(2)),
+          dateDisplay: y && m && d ? `${d}/${m}/${y}` : dStr,
+        };
+      }
+    }
+  }
+
+  const resolvedDate = String(priceRows[0]?.date || today);
+  const [ry, rm, rd] = resolvedDate.split('-');
+  const resolvedDateDisplay = ry && rm && rd ? `${rd}/${rm}/${ry}` : resolvedDate;
+
+  // Group price rows by code (latest session + previous session for OI change)
+  const latestByCode = new Map<string, any>();
+  const prevByCode = new Map<string, any>();
+  for (const row of priceRows) {
+    const code = String(row.code || '').toUpperCase().trim();
+    if (!code) continue;
+    const dStr = String(row.date || '');
+    if (!latestByCode.has(code)) {
+      if (dStr === resolvedDate) {
+        latestByCode.set(code, row);
+      }
+    } else if (!prevByCode.has(code) && dStr < resolvedDate) {
+      prevByCode.set(code, row);
+    }
+  }
+
+  const foreignByCode = new Map<string, any>();
+  for (const row of foreignRows) {
+    const code = String(row.code || '').toUpperCase().trim();
+    if (code && !foreignByCode.has(code) && String(row.tradingDate || '') === resolvedDate) {
+      foreignByCode.set(code, row);
+    }
+  }
+
+  const contracts: DerivativeContractSummary[] = [];
+  for (const [code, row] of latestByCode.entries()) {
+    const deriCode = String(row.deriCode || code).toUpperCase().trim();
+    const group = classifyDerivativeGroup(code, deriCode);
+    const meta = metaByCode.get(code);
+    const prev = prevByCode.get(code);
+    const f = foreignByCode.get(code);
+
+    const close = Number(row.close ?? 0);
+    const open = Number(row.open ?? close);
+    const high = Number(row.high ?? close);
+    const low = Number(row.low ?? close);
+    const delta = Number(row.change ?? 0);
+    const pct = Number(row.pctChange ?? 0);
+    const ref = Number((close - delta).toFixed(3));
+    const volume = Math.round(Number(row.nmVolume ?? row.accumulatedVol ?? 0));
+    const rawVal = Number(row.nmValue ?? 0);
+    const valueBil = rawVal > 0 ? Number((rawVal / 1e9).toFixed(2)) : 0;
+    const ptVolume = Math.round(Number(row.ptVolume ?? 0));
+    const openInterest = Math.round(Number(row.openInterest ?? 0));
+    const prevOi = prev ? Math.round(Number(prev.openInterest ?? 0)) : openInterest;
+    const oiChange = prev ? openInterest - prevOi : 0;
+
+    const underlyingSymbol = group === 'VN30' ? 'VN30' : group === 'VN100' ? 'VN100' : '';
+    const underlyingPrice =
+      underlyingSymbol === 'VN30'
+        ? underlyings.VN30?.close ?? null
+        : underlyingSymbol === 'VN100'
+        ? underlyings.VN100?.close ?? null
+        : null;
+    const basis =
+      underlyingPrice !== null && close > 0 ? Number((close - underlyingPrice).toFixed(2)) : null;
+    const basisPct =
+      basis !== null && underlyingPrice && underlyingPrice > 0
+        ? Number(((basis / underlyingPrice) * 100).toFixed(2))
+        : null;
+
+    const expiryDate = String(meta?.expiryDate || meta?.lastTradingDate || '');
+    const [ey, em, ed] = expiryDate.split('-');
+    const expiryDateDisplay = ey && em && ed ? `${ed}/${em}/${ey}` : '—';
+    const daysToExpiry = expiryDate ? calcDaysBetween(today, expiryDate) : null;
+
+    const fBuyVol = Math.round(Number(f?.buyVol ?? 0));
+    const fSellVol = Math.round(Number(f?.sellVol ?? 0));
+    const fNetVol = Math.round(Number(f?.netVol ?? fBuyVol - fSellVol));
+    const fNetValBil = Number((Number(f?.netVal ?? 0) / 1e9).toFixed(2));
+
+    contracts.push({
+      code,
+      deriCode,
+      name: String(meta?.name || `HĐTL ${deriCode}`),
+      group,
+      underlyingSymbol,
+      underlyingPrice,
+      expiryDate,
+      expiryDateDisplay,
+      daysToExpiry,
+      date: resolvedDate,
+      dateDisplay: resolvedDateDisplay,
+      open: Number(open.toFixed(2)),
+      high: Number(high.toFixed(2)),
+      low: Number(low.toFixed(2)),
+      close: Number(close.toFixed(2)),
+      ref: Number(ref.toFixed(2)),
+      delta: Number(delta.toFixed(2)),
+      pct: Number(pct.toFixed(2)),
+      basis,
+      basisPct,
+      volume,
+      valueBil,
+      ptVolume,
+      openInterest,
+      oiChange,
+      fBuyVol,
+      fSellVol,
+      fNetVol,
+      fNetValBil,
+    });
+  }
+
+  contracts.sort((a, b) => {
+    const diff = derivSortOrder(a.deriCode, a.group) - derivSortOrder(b.deriCode, b.group);
+    if (diff !== 0) return diff;
+    return b.volume - a.volume;
+  });
+
+  const totals = contracts.reduce(
+    (acc, c) => {
+      acc.totalVolume += c.volume;
+      acc.totalValueBil += c.valueBil;
+      acc.totalOi += c.openInterest;
+      acc.totalOiChange += c.oiChange;
+      acc.totalForeignNetVol += c.fNetVol;
+      return acc;
+    },
+    { totalVolume: 0, totalValueBil: 0, totalOi: 0, totalOiChange: 0, totalForeignNetVol: 0 }
+  );
+  totals.totalValueBil = Number(totals.totalValueBil.toFixed(1));
+
+  const result: DerivativesOverviewResult = {
+    resolvedDate,
+    resolvedDateDisplay,
+    source: 'VNDirect',
+    underlyings,
+    contracts,
+    totals,
+  };
+  derivativesOverviewCache = { ts: now, data: result };
+  return result;
+}
+
+export async function fetchDerivativeContractSessions(
+  code: string,
+  forceRefresh = false
+): Promise<DerivativeSessionRow[]> {
+  const symU = code.toUpperCase().trim();
+  const now = Date.now();
+  const ttl = isVnMarketHours() ? 20_000 : 60_000;
+  if (!forceRefresh) {
+    const hit = derivativeSessionsCache.get(symU);
+    if (hit && now - hit.ts < ttl) {
+      return hit.data.map((r) => ({ ...r }));
+    }
+  }
+
+  const [pricesJson, foreignJson] = await Promise.all([
+    fetchVndirectJson(
+      `https://api-finfo.vndirect.com.vn/v4/derivative_prices?sort=date:desc&q=code:${encodeURIComponent(
+        symU
+      )}&size=15`,
+      9000
+    ),
+    fetchVndirectJson(
+      `https://api-finfo.vndirect.com.vn/v4/foreigns?sort=tradingDate:desc&q=code:${encodeURIComponent(
+        symU
+      )}&size=15`,
+      9000
+    ),
+  ]);
+
+  const rows: any[] = Array.isArray(pricesJson?.data) ? pricesJson.data : [];
+  const fRows: any[] = Array.isArray(foreignJson?.data) ? foreignJson.data : [];
+  const fByDate = new Map<string, any>();
+  for (const f of fRows) {
+    if (f.tradingDate) fByDate.set(String(f.tradingDate), f);
+  }
+
+  const out: DerivativeSessionRow[] = [];
+  for (let i = 0; i < Math.min(rows.length, 12); i++) {
+    const r = rows[i];
+    const prev = rows[i + 1];
+    const dStr = String(r.date || '');
+    const [y, m, d] = dStr.split('-');
+    const oi = Math.round(Number(r.openInterest ?? 0));
+    const prevOi = prev ? Math.round(Number(prev.openInterest ?? 0)) : oi;
+    const f = fByDate.get(dStr);
+    const fBuyVol = Math.round(Number(f?.buyVol ?? 0));
+    const fSellVol = Math.round(Number(f?.sellVol ?? 0));
+    out.push({
+      date: dStr,
+      dateDisplay: y && m && d ? `${d}/${m}/${y}` : dStr,
+      open: Number(Number(r.open ?? 0).toFixed(2)),
+      high: Number(Number(r.high ?? 0).toFixed(2)),
+      low: Number(Number(r.low ?? 0).toFixed(2)),
+      close: Number(Number(r.close ?? 0).toFixed(2)),
+      delta: Number(Number(r.change ?? 0).toFixed(2)),
+      pct: Number(Number(r.pctChange ?? 0).toFixed(2)),
+      volume: Math.round(Number(r.nmVolume ?? r.accumulatedVol ?? 0)),
+      valueBil: Number((Number(r.nmValue ?? 0) / 1e9).toFixed(2)),
+      openInterest: oi,
+      oiChange: prev ? oi - prevOi : 0,
+      fBuyVol,
+      fSellVol,
+      fNetVol: Math.round(Number(f?.netVol ?? fBuyVol - fSellVol)),
+    });
+  }
+
+  derivativeSessionsCache.set(symU, { ts: now, data: out });
+  return out;
 }
 
 export async function fetchBatchOhlcvSsi(
@@ -1333,6 +1991,8 @@ export class SSIWebSocketManager {
     { bars1m: OhlcvBar[]; barsD: OhlcvBar[]; source: 'SSI' | 'VNDirect'; updatedAt: string }
   >();
   private minuteBars = new Map<string, Map<string, OhlcvBar>>();
+  private matchedTrades = new Map<string, MatchedTrade[]>();
+  private tradeSeq = 0;
   private barDate = vnTodayStr();
   private subscribed = new Set<string>();
 
@@ -1524,11 +2184,14 @@ export class SSIWebSocketManager {
 
   private recordRealtimeTick(parsed: {
     symbol: string;
-    exchange?: 'HOSE' | 'HNX' | 'UPCOM';
+    exchange?: 'HOSE' | 'HNX' | 'UPCOM' | 'DER';
     last: number;
     open?: number;
     high?: number;
     low?: number;
+    avg?: number;
+    ceil?: number;
+    floor?: number;
     ref: number | null;
     delta: number;
     pct: number;
@@ -1540,12 +2203,15 @@ export class SSIWebSocketManager {
     fSellVol?: number;
     fSellValBil?: number;
     fCurrentRoom?: number;
+    bids?: OrderBookLevel[];
+    asks?: OrderBookLevel[];
   }) {
     const sym = parsed.symbol;
     const parts = vnNowParts();
 
     if (parts.dateStr !== this.barDate) {
       this.minuteBars.clear();
+      this.matchedTrades.clear();
       this.ssiWsTicks.clear();
       this.prevCumVol.clear();
       this.barDate = parts.dateStr;
@@ -1556,13 +2222,24 @@ export class SSIWebSocketManager {
     const prevVol = this.prevCumVol.get(sym);
     let deltaVol = 0;
     if (parsed.volume > 0) {
-      if (prevVol !== undefined && parsed.volume >= prevVol) {
+      if (prevVol !== undefined && parsed.volume > prevVol) {
         deltaVol = parsed.volume - prevVol;
-      } else if (parsed.lastVol && parsed.lastVol > 0) {
+      } else if (prevVol === undefined && parsed.lastVol && parsed.lastVol > 0) {
         deltaVol = parsed.lastVol;
       }
       this.prevCumVol.set(sym, parsed.volume);
     }
+
+    // Infer aggressive trade side by comparing matched price against previous/current top Bid & Ask
+    const refBids = prevWs?.bids?.length ? prevWs.bids : parsed.bids;
+    const refAsks = prevWs?.asks?.length ? prevWs.asks : parsed.asks;
+    const bestBid = refBids?.[0]?.price;
+    const bestAsk = refAsks?.[0]?.price;
+    let inferredSide: 'B' | 'S' | 'M' = 'M';
+    if (bestAsk && parsed.last >= bestAsk) inferredSide = 'B';
+    else if (bestBid && parsed.last <= bestBid) inferredSide = 'S';
+    else if (prevWs && parsed.last > prevWs.last) inferredSide = 'B';
+    else if (prevWs && parsed.last < prevWs.last) inferredSide = 'S';
 
     const tick: LiveTick = {
       symbol: sym,
@@ -1571,17 +2248,23 @@ export class SSIWebSocketManager {
       open: parsed.open ?? prevWs?.open,
       high: parsed.high ?? (prevWs?.high ? Math.max(prevWs.high, parsed.last) : parsed.last),
       low: parsed.low ?? (prevWs?.low ? Math.min(prevWs.low, parsed.last) : parsed.last),
+      avg: parsed.avg ?? prevWs?.avg,
+      ceil: parsed.ceil ?? prevWs?.ceil,
+      floor: parsed.floor ?? prevWs?.floor,
       ref: refVal,
       delta: parsed.delta,
       pct: parsed.pct,
       volume: parsed.volume > 0 ? parsed.volume : prevWs?.volume ?? 0,
-      lastVol: parsed.lastVol,
+      lastVol: deltaVol > 0 ? deltaVol : parsed.lastVol,
       value_bil: parsed.value_bil ?? prevWs?.value_bil,
       fBuyVol: parsed.fBuyVol ?? prevWs?.fBuyVol,
       fBuyValBil: parsed.fBuyValBil ?? prevWs?.fBuyValBil,
       fSellVol: parsed.fSellVol ?? prevWs?.fSellVol,
       fSellValBil: parsed.fSellValBil ?? prevWs?.fSellValBil,
       fCurrentRoom: parsed.fCurrentRoom ?? prevWs?.fCurrentRoom,
+      side: inferredSide,
+      bids: parsed.bids ?? prevWs?.bids,
+      asks: parsed.asks ?? prevWs?.asks,
       time: parts.hms,
       tradeDate: parts.dateStr,
       liveSource: 'SSI_WS',
@@ -1598,7 +2281,14 @@ export class SSIWebSocketManager {
       this.ssiWsTicks.set(tSym, mirroredTick);
       this.liveTicks.set(tSym, mirroredTick);
 
-      // Only broadcast when price, volume, pct, value, or foreign flow actually changed
+      const bidAskChanged =
+        (parsed.bids?.[0]?.price !== prevAny?.bids?.[0]?.price ||
+          parsed.bids?.[0]?.vol !== prevAny?.bids?.[0]?.vol ||
+          parsed.asks?.[0]?.price !== prevAny?.asks?.[0]?.price ||
+          parsed.asks?.[0]?.vol !== prevAny?.asks?.[0]?.vol) &&
+        Boolean(parsed.bids || parsed.asks);
+
+      // Broadcast when price, volume, pct, value, orderbook, or foreign flow changed
       if (
         !prevAny ||
         prevAny.last !== mirroredTick.last ||
@@ -1608,9 +2298,29 @@ export class SSIWebSocketManager {
         prevAny.fBuyVol !== mirroredTick.fBuyVol ||
         prevAny.fSellVol !== mirroredTick.fSellVol ||
         prevAny.fBuyValBil !== mirroredTick.fBuyValBil ||
-        prevAny.fSellValBil !== mirroredTick.fSellValBil
+        prevAny.fSellValBil !== mirroredTick.fSellValBil ||
+        bidAskChanged
       ) {
         emitted[tSym] = mirroredTick;
+      }
+
+      // Record individual real-time matched execution tick whenever volume increments
+      if (deltaVol > 0) {
+        const list = this.matchedTrades.get(tSym) || [];
+        this.tradeSeq += 1;
+        list.push({
+          id: `ws_${Date.now()}_${this.tradeSeq}`,
+          time: parts.hms,
+          price: tick.last,
+          delta: Number(tick.delta.toFixed(2)),
+          pct: Number(tick.pct.toFixed(2)),
+          vol: deltaVol,
+          cumVol: tick.volume,
+          side: inferredSide,
+          source: 'SSI_WS',
+        });
+        if (list.length > 500) list.splice(0, list.length - 500);
+        this.matchedTrades.set(tSym, list);
       }
 
       const existingBoard = this.liveBoard.get(tSym);
@@ -1621,6 +2331,9 @@ export class SSIWebSocketManager {
           open: tick.open ?? existingBoard.open,
           high: tick.high ?? existingBoard.high,
           low: tick.low ?? existingBoard.low,
+          avg: tick.avg ?? existingBoard.avg,
+          ceil: tick.ceil ?? existingBoard.ceil,
+          floor: tick.floor ?? existingBoard.floor,
           delta: tick.delta,
           pct: tick.pct,
           volume: tick.volume > 0 ? tick.volume : existingBoard.volume,
@@ -1630,6 +2343,8 @@ export class SSIWebSocketManager {
           fSellVol: tick.fSellVol ?? existingBoard.fSellVol,
           fSellValBil: tick.fSellValBil ?? existingBoard.fSellValBil,
           fCurrentRoom: tick.fCurrentRoom ?? existingBoard.fCurrentRoom,
+          bids: tick.bids ?? existingBoard.bids,
+          asks: tick.asks ?? existingBoard.asks,
           time: tick.time,
           tradeDate: tick.tradeDate,
           liveSource: 'SSI_WS',
@@ -1880,6 +2595,14 @@ export class SSIWebSocketManager {
     const map = this.minuteBars.get(symU);
     if (!map) return [];
     return [...map.values()].sort((a, b) => a.t - b.t).map((b) => ({ ...b }));
+  }
+
+  getMatchedTrades(symbol: string): MatchedTrade[] {
+    const symU = symbol.toUpperCase().trim();
+    if (this.barDate !== vnTodayStr()) return [];
+    const list = this.matchedTrades.get(symU);
+    if (!list || !list.length) return [];
+    return [...list].reverse().map((t) => ({ ...t }));
   }
 }
 

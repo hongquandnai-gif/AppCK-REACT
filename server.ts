@@ -10,14 +10,18 @@ import {
   buildIndustryMapFromCatalog,
   clearAllCaches,
   fetchBatchOhlcvSsi,
+  fetchDerivativeContractSessions,
+  fetchDerivativesOverview,
   fetchExchangeBoardWithFallback,
   fetchForeignIndexHistory,
   fetchForeignStocksByDate,
   fetchFullStockCatalog,
   fetchIndexMarketStats,
+  fetchRealMatchedTradesAndQuote,
   fetchSsiOhlcvWithMetaCached,
   fetchVnIndexLeaderLaggard,
   getSsiWsManager,
+  isDerivativeSymbol,
   isSsiRestBlocked,
   isVnMarketHours,
   selectCatalogSymbols,
@@ -26,7 +30,9 @@ import {
   type ForeignRecord,
   type IndexSessionStat,
   type LiveTick,
+  type MatchedTrade,
   type OhlcvBar,
+  type RealQuoteSnapshot,
 } from './server/ssiClient.ts';
 import {
   computeDistributionDaysCore,
@@ -1085,8 +1091,9 @@ app.get('/api/foreign-trading', async (req, res) => {
 
     const wsHasTargetForeign = Object.entries(wsSnap).some(([sym, t]) => {
       const meta = catalog.stocks[sym];
-      const fl = t.exchange || (meta?.exchange !== 'INDEX' ? meta?.exchange : undefined);
-      if (!fl || !targetFloors.includes(fl)) return false;
+      const rawFl = t.exchange || (meta?.exchange !== 'INDEX' ? meta?.exchange : undefined);
+      if (rawFl !== 'HOSE' && rawFl !== 'HNX' && rawFl !== 'UPCOM') return false;
+      if (!targetFloors.includes(rawFl)) return false;
       return (t.fBuyVol ?? 0) > 0 || (t.fSellVol ?? 0) > 0 || (t.fBuyValBil ?? 0) > 0 || (t.fSellValBil ?? 0) > 0;
     });
 
@@ -1188,8 +1195,10 @@ app.get('/api/foreign-trading', async (req, res) => {
     if (stockResolvedDate === today) {
       for (const [sym, wsTick] of Object.entries(wsSnap)) {
         const meta = catalog.stocks[sym];
-        const fl = wsTick.exchange || (meta?.exchange !== 'INDEX' ? meta?.exchange : undefined);
-        if (!fl || (exchange !== 'ALL' && fl !== exchange)) continue;
+        const rawFl = wsTick.exchange || (meta?.exchange !== 'INDEX' ? meta?.exchange : undefined);
+        if (rawFl !== 'HOSE' && rawFl !== 'HNX' && rawFl !== 'UPCOM') continue;
+        const fl: 'HOSE' | 'HNX' | 'UPCOM' = rawFl;
+        if (exchange !== 'ALL' && fl !== exchange) continue;
 
         const existing = stockMap.get(sym);
         const wsBuyVol = wsTick.fBuyVol ?? 0;
@@ -2384,7 +2393,41 @@ app.get('/api/chart/eod', async (req, res) => {
   }
 });
 
-// 4.2 INTRADAY CHART (7-day lookback to latest session + live SSI WS minute bars + automatic EOD fallback)
+// 4.2 INTRADAY CHART + REAL TICK-BY-TICK MATCHED TAPE & ORDERBOOK
+function mergeLiveMatchedTrades(
+  baseTrades: MatchedTrade[],
+  wsTrades: MatchedTrade[],
+  maxItems = 350
+): {
+  trades: MatchedTrade[];
+  addedTrades: MatchedTrade[];
+} {
+  if (!wsTrades.length) return { trades: baseTrades.slice(0, maxItems), addedTrades: [] };
+  const latestBaseTime = baseTrades[0]?.time || '';
+  const latestBaseCum = baseTrades[0]?.cumVol || 0;
+  const seen = new Set<string>(
+    baseTrades.slice(0, 80).map((t) => `${t.time}|${t.price}|${t.vol}|${t.cumVol}`)
+  );
+  const addedTrades: MatchedTrade[] = [];
+  for (const wt of wsTrades) {
+    const k = `${wt.time}|${wt.price}|${wt.vol}|${wt.cumVol}`;
+    if (seen.has(k)) continue;
+    // Keep live WS ticks that are strictly newer than or at the latest VPS tape timestamp/cumVol
+    if (
+      !baseTrades.length ||
+      wt.time > latestBaseTime ||
+      (wt.time === latestBaseTime && wt.cumVol > latestBaseCum)
+    ) {
+      seen.add(k);
+      addedTrades.push(wt);
+    }
+  }
+  return {
+    trades: [...addedTrades, ...baseTrades].slice(0, maxItems),
+    addedTrades,
+  };
+}
+
 app.get('/api/chart/intraday', async (req, res) => {
   try {
     const today = vnTodayStr();
@@ -2393,19 +2436,21 @@ app.get('/api/chart/intraday', async (req, res) => {
     const tf = String(req.query.tf || '1');
     const tfMinutes = Math.max(1, Number(tf) || 1);
     const refresh = req.query.refresh === '1';
+    const isLatestRequest = dateStr >= today;
 
     if (refresh) clearAllCaches();
     wsMgr.subscribe([symbol]);
     const tick =
-      dateStr === today
+      isLatestRequest
         ? wsMgr.getLiveWsSnapshot([symbol])[symbol] ||
           (isVnMarketHours() ? wsMgr.getSnapshot([symbol])[symbol] : undefined)
         : undefined;
 
     const lookbackStart = addDaysToDateStr(dateStr, -7);
-    const [catalog, fetched] = await Promise.all([
+    const [catalog, fetched, realTape] = await Promise.all([
       fetchFullStockCatalog(),
       fetchSsiOhlcvWithMetaCached(symbol, lookbackStart, dateStr, tf, refresh),
+      isLatestRequest ? fetchRealMatchedTradesAndQuote(symbol, refresh) : Promise.resolve(null),
     ]);
 
     const meta = catalog.stocks[symbol];
@@ -2414,7 +2459,7 @@ app.get('/api/chart/intraday', async (req, res) => {
     let resolvedDate: string | null = null;
     let bars = fetched.bars.filter((b) => b.date <= dateStr);
 
-    if (dateStr === today) {
+    if (isLatestRequest) {
       const wsBars1m = wsMgr.getMinuteBars(symbol);
       const wsBarsResampled = resampleIntradayBars(wsBars1m, tfMinutes);
       if (wsBarsResampled.length) {
@@ -2450,7 +2495,86 @@ app.get('/api/chart/intraday', async (req, res) => {
       }
     }
 
-    if (!bars.length) {
+    // Merge real tick-by-tick trades (VPS historical session tape + live SSI WS executions)
+    const wsTrades = isLatestRequest ? wsMgr.getMatchedTrades(symbol).slice(0, 300) : [];
+    const baseTrades = realTape?.trades || [];
+    const { trades: mergedTrades, addedTrades } = mergeLiveMatchedTrades(baseTrades, wsTrades, 350);
+
+    let buyActiveVol = realTape?.buyActiveVol || 0;
+    let sellActiveVol = realTape?.sellActiveVol || 0;
+    let neutralVol = realTape?.neutralVol || 0;
+    let totalTradeCount = (realTape?.totalTradeCount || baseTrades.length) + addedTrades.length;
+
+    const priceLevelMap = new Map<
+      number,
+      { price: number; totalVol: number; buyVol: number; sellVol: number; neutralVol: number }
+    >();
+    for (const lvl of realTape?.priceLevels || []) {
+      priceLevelMap.set(lvl.price, { ...lvl });
+    }
+    for (const wt of addedTrades) {
+      if (wt.side === 'B') buyActiveVol += wt.vol;
+      else if (wt.side === 'S') sellActiveVol += wt.vol;
+      else neutralVol += wt.vol;
+      const pk = Number(wt.price.toFixed(2));
+      const existing = priceLevelMap.get(pk) || {
+        price: pk,
+        totalVol: 0,
+        buyVol: 0,
+        sellVol: 0,
+        neutralVol: 0,
+      };
+      existing.totalVol += wt.vol;
+      if (wt.side === 'B') existing.buyVol += wt.vol;
+      else if (wt.side === 'S') existing.sellVol += wt.vol;
+      else existing.neutralVol += wt.vol;
+      priceLevelMap.set(pk, existing);
+    }
+    const priceLevels = [...priceLevelMap.values()].sort((a, b) => b.price - a.price);
+
+    // Build / overlay live quote snapshot (3-step Bid/Ask + Ceil/Floor/Ref/OHLC/Foreign)
+    let quote: RealQuoteSnapshot | null = realTape?.quote ? { ...realTape.quote } : null;
+    if (tick && tick.last > 0) {
+      const refPx = tick.ref ?? quote?.ref ?? null;
+      const delta =
+        refPx && refPx > 0 ? Number((tick.last - refPx).toFixed(2)) : Number((tick.delta ?? 0).toFixed(2));
+      const pct =
+        refPx && refPx > 0
+          ? Number((((tick.last - refPx) / refPx) * 100).toFixed(2))
+          : Number((tick.pct ?? 0).toFixed(2));
+      const nextVol = Math.max(tick.volume || 0, quote?.volume || 0);
+      quote = {
+        symbol,
+        last: Number(tick.last.toFixed(2)),
+        ref: refPx,
+        ceil: tick.ceil ?? quote?.ceil ?? null,
+        floor: tick.floor ?? quote?.floor ?? null,
+        open: tick.open ?? quote?.open ?? null,
+        high: Math.max(tick.high || 0, quote?.high || 0, tick.last) || null,
+        low:
+          Math.min(
+            tick.low && tick.low > 0 ? tick.low : Number.POSITIVE_INFINITY,
+            quote?.low && quote.low > 0 ? quote.low : Number.POSITIVE_INFINITY,
+            tick.last
+          ) || null,
+        avg: tick.avg ?? quote?.avg ?? null,
+        delta,
+        pct,
+        volume: nextVol,
+        valueBil:
+          tick.value_bil && tick.value_bil > 0
+            ? Number(tick.value_bil.toFixed(3))
+            : quote?.valueBil ?? null,
+        fBuyVol: Math.max(tick.fBuyVol || 0, quote?.fBuyVol || 0),
+        fSellVol: Math.max(tick.fSellVol || 0, quote?.fSellVol || 0),
+        fRoom: tick.fCurrentRoom ?? quote?.fRoom ?? null,
+        bids: tick.bids?.length ? tick.bids : quote?.bids || [],
+        asks: tick.asks?.length ? tick.asks : quote?.asks || [],
+        source: tick.liveSource === 'SSI_WS' ? 'SSI WS' : quote?.source || 'VPS Real-Time',
+      };
+    }
+
+    if (!bars.length && !mergedTrades.length) {
       return res.json({
         symbol,
         companyName: meta?.companyName || symbol,
@@ -2461,12 +2585,53 @@ app.get('/api/chart/intraday', async (req, res) => {
         resolvedDate: null,
         fallbackToDaily: false,
         empty: true,
+        quote,
+        trades: [],
+        totalTradeCount: 0,
+        buyActiveVol: 0,
+        sellActiveVol: 0,
+        neutralVol: 0,
+        priceLevels: [],
+        tapeSource: '',
         bars: [],
       });
     }
 
-    if (dateStr === today && resolvedDate === today && tick) {
+    if (isLatestRequest && resolvedDate === today && tick && bars.length) {
       bars = patchLiveCandle(bars, tick, !fallbackToDaily);
+    }
+
+    // Fallback quote from bars when viewing historical dates or indices
+    if (!quote && bars.length) {
+      const lastBar = bars[bars.length - 1];
+      const firstBar = bars[0];
+      const sessHigh = Math.max(...bars.map((b) => b.high));
+      const sessLow = Math.min(...bars.map((b) => b.low));
+      const sessVol = bars.reduce((s, b) => s + (b.volume || 0), 0);
+      quote = {
+        symbol,
+        last: lastBar.close,
+        ref: firstBar.open,
+        ceil: null,
+        floor: null,
+        open: firstBar.open,
+        high: sessHigh,
+        low: sessLow,
+        avg: null,
+        delta: Number((lastBar.close - firstBar.open).toFixed(2)),
+        pct:
+          firstBar.open > 0
+            ? Number((((lastBar.close - firstBar.open) / firstBar.open) * 100).toFixed(2))
+            : 0,
+        volume: sessVol,
+        valueBil: null,
+        fBuyVol: 0,
+        fSellVol: 0,
+        fRoom: null,
+        bids: [],
+        asks: [],
+        source,
+      };
     }
 
     const multiDay = new Set(bars.map((b) => b.date)).size > 1;
@@ -2480,12 +2645,16 @@ app.get('/api/chart/intraday', async (req, res) => {
       low: b.low,
       close: b.close,
       volume: b.volume,
-      prevClose: i > 0 ? bars[i - 1].close : null,
+      prevClose: i > 0 ? bars[i - 1].close : quote?.ref ?? null,
       pct:
         i > 0 && bars[i - 1].close > 0
           ? Number((((b.close - bars[i - 1].close) / bars[i - 1].close) * 100).toFixed(2))
           : 0,
     }));
+
+    const tapeSourceParts: string[] = [];
+    if (realTape?.source) tapeSourceParts.push(realTape.source);
+    if (tick?.liveSource === 'SSI_WS' || addedTrades.length > 0) tapeSourceParts.push('SSI WS');
 
     res.json({
       symbol,
@@ -2493,18 +2662,314 @@ app.get('/api/chart/intraday', async (req, res) => {
       exchange: meta?.exchange || '',
       industry: meta?.industry || '',
       source: tick?.liveSource === 'SSI_WS' ? `${source} + SSI WS` : source,
-      liveWsActive: tick?.liveSource === 'SSI_WS',
-      liveTime: tick?.liveSource === 'SSI_WS' ? tick.time : null,
+      tapeSource: tapeSourceParts.join(' + ') || source,
+      liveWsActive: tick?.liveSource === 'SSI_WS' || addedTrades.length > 0,
+      liveTime: tick?.liveSource === 'SSI_WS' ? tick.time : mergedTrades[0]?.time || null,
       requestedDate: dateStr,
       requestedDateDisplay: formatDdMmYyyy(dateStr),
       resolvedDate,
       resolvedDateDisplay: resolvedDate ? formatDdMmYyyy(resolvedDate) : null,
       fallbackToDaily,
       empty: false,
+      quote,
+      trades: mergedTrades,
+      totalTradeCount,
+      buyActiveVol,
+      sellActiveVol,
+      neutralVol,
+      priceLevels,
       bars: outBars,
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Intraday chart error' });
+  }
+});
+
+// ==============================================================================
+// 4.3 DERIVATIVES (PHÁI SINH) OVERVIEW & PER-CONTRACT CHART / TRADING
+// ==============================================================================
+function filterDerivTradingHours(bars: OhlcvBar[]): OhlcvBar[] {
+  if (!bars.length) return bars;
+  const filtered = bars.filter((b) => {
+    const [hh, mm] = b.time.split(':').map(Number);
+    const hhmm = hh * 100 + mm;
+    return (hhmm >= 845 && hhmm <= 1130) || (hhmm >= 1300 && hhmm <= 1500);
+  });
+  return filtered.length ? filtered : bars;
+}
+
+app.get('/api/derivatives/overview', async (req, res) => {
+  try {
+    const refresh = req.query.refresh === '1';
+    if (refresh) clearAllCaches();
+
+    const overview = await fetchDerivativesOverview(refresh);
+    const subCodes = [...overview.contracts.map((c) => c.code), 'VN30', 'VN100'];
+    wsMgr.subscribe(subCodes);
+    const liveMap = wsMgr.getLiveWsSnapshot(subCodes);
+
+    let liveWsActive = false;
+    let liveTime: string | null = null;
+
+    const underlyings = {
+      VN30: overview.underlyings.VN30 ? { ...overview.underlyings.VN30 } : null,
+      VN100: overview.underlyings.VN100 ? { ...overview.underlyings.VN100 } : null,
+    };
+
+    for (const uKey of ['VN30', 'VN100'] as const) {
+      const ut = liveMap[uKey];
+      if (ut && ut.last > 0 && underlyings[uKey]) {
+        liveWsActive = true;
+        if (!liveTime || ut.time > liveTime) liveTime = ut.time;
+        underlyings[uKey] = {
+          ...underlyings[uKey]!,
+          close: Number(ut.last.toFixed(2)),
+          delta: Number(ut.delta.toFixed(2)),
+          pct: Number(ut.pct.toFixed(2)),
+        };
+      }
+    }
+
+    const contracts = overview.contracts.map((c) => {
+      const tick = liveMap[c.code];
+      const uPx =
+        c.underlyingSymbol === 'VN30'
+          ? underlyings.VN30?.close ?? c.underlyingPrice
+          : c.underlyingSymbol === 'VN100'
+          ? underlyings.VN100?.close ?? c.underlyingPrice
+          : c.underlyingPrice;
+
+      if (!tick || tick.last <= 0) {
+        const basis = uPx !== null && c.close > 0 ? Number((c.close - uPx).toFixed(2)) : c.basis;
+        const basisPct =
+          basis !== null && uPx && uPx > 0 ? Number(((basis / uPx) * 100).toFixed(2)) : c.basisPct;
+        return {
+          ...c,
+          underlyingPrice: uPx,
+          basis,
+          basisPct,
+          ceil: null as number | null,
+          floor: null as number | null,
+          avg: null as number | null,
+          bids: [] as { price: number; vol: number }[],
+          asks: [] as { price: number; vol: number }[],
+          liveWsActive: false,
+          liveTime: null as string | null,
+        };
+      }
+
+      liveWsActive = true;
+      if (!liveTime || tick.time > liveTime) liveTime = tick.time;
+      const close = Number(tick.last.toFixed(2));
+      const ref = tick.ref && tick.ref > 0 ? Number(tick.ref.toFixed(2)) : c.ref;
+      const delta = ref > 0 ? Number((close - ref).toFixed(2)) : Number(tick.delta.toFixed(2));
+      const pct = ref > 0 ? Number(((delta / ref) * 100).toFixed(2)) : Number(tick.pct.toFixed(2));
+      const basis = uPx !== null ? Number((close - uPx).toFixed(2)) : null;
+      const basisPct =
+        basis !== null && uPx && uPx > 0 ? Number(((basis / uPx) * 100).toFixed(2)) : null;
+
+      return {
+        ...c,
+        close,
+        ref,
+        open: tick.open && tick.open > 0 ? Number(tick.open.toFixed(2)) : c.open,
+        high: Math.max(c.high, tick.high || 0, close),
+        low:
+          Math.min(
+            c.low > 0 ? c.low : Number.POSITIVE_INFINITY,
+            tick.low && tick.low > 0 ? tick.low : Number.POSITIVE_INFINITY,
+            close
+          ) || close,
+        delta,
+        pct,
+        volume: Math.max(c.volume, Math.round(tick.volume || 0)),
+        underlyingPrice: uPx,
+        basis,
+        basisPct,
+        ceil: tick.ceil ?? null,
+        floor: tick.floor ?? null,
+        avg: tick.avg ?? null,
+        bids: tick.bids || [],
+        asks: tick.asks || [],
+        liveWsActive: true,
+        liveTime: tick.time || null,
+      };
+    });
+
+    const totals = {
+      ...overview.totals,
+      totalVolume: contracts.reduce((s, c) => s + c.volume, 0),
+    };
+
+    res.json({
+      resolvedDate: overview.resolvedDate,
+      resolvedDateDisplay: overview.resolvedDateDisplay,
+      source: liveWsActive ? `${overview.source} + SSI WS` : overview.source,
+      liveWsActive,
+      liveTime,
+      underlyings,
+      contracts,
+      totals,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Derivatives overview error' });
+  }
+});
+
+app.get('/api/derivatives/contract', async (req, res) => {
+  try {
+    const today = vnTodayStr();
+    const code = String(req.query.code || '41I1GC000').toUpperCase().trim();
+    const deriCode = String(req.query.deriCode || '').toUpperCase().trim();
+    const rawTf = String(req.query.tf || '5').toUpperCase().trim();
+    const validTfs = new Set(['1', '5', '15', '30', '60', 'D']);
+    const tf = validTfs.has(rawTf) ? rawTf : '5';
+    const isDaily = tf === 'D';
+    const tfMinutes = isDaily ? 1440 : Math.max(1, Number(tf) || 5);
+    const refresh = req.query.refresh === '1';
+
+    if (refresh) clearAllCaches();
+    wsMgr.subscribe(isDerivativeSymbol(code) ? [code, 'VN30', 'VN100'] : [code]);
+    const tick = wsMgr.getLiveWsSnapshot([code])[code];
+
+    const lookbackDays = isDaily ? -180 : tf === '1' ? -7 : tf === '5' ? -10 : -20;
+    const startDate = addDaysToDateStr(today, lookbackDays);
+
+    const [fetchedPrimary, sessions] = await Promise.all([
+      fetchSsiOhlcvWithMetaCached(code, startDate, today, tf, refresh),
+      fetchDerivativeContractSessions(code, refresh),
+    ]);
+
+    let fetched = fetchedPrimary;
+    if (!fetched.bars.length && deriCode && deriCode !== code) {
+      fetched = await fetchSsiOhlcvWithMetaCached(deriCode, startDate, today, tf, refresh);
+    }
+
+    let source = fetched.source;
+    let bars = fetched.bars.filter((b) => b.date <= today);
+
+    if (!isDaily) {
+      const wsBars1m = wsMgr.getMinuteBars(code);
+      const wsResampled = resampleIntradayBars(wsBars1m, tfMinutes);
+      if (wsResampled.length) {
+        const merged = mergeLiveIntradaySeries(
+          bars.filter((b) => b.date === today),
+          wsResampled,
+          today
+        );
+        if (merged.length) {
+          const older = bars.filter((b) => b.date < today);
+          bars = [...older, ...merged];
+          source = 'SSI';
+        }
+      }
+
+      if (bars.length) {
+        const distinctDates = [...new Set(bars.map((b) => b.date))].sort();
+        const keepDays = tf === '1' ? 1 : tf === '5' ? 2 : tf === '15' ? 3 : 5;
+        const allowed = new Set(distinctDates.slice(-keepDays));
+        bars = filterDerivTradingHours(bars.filter((b) => allowed.has(b.date)));
+      }
+    }
+
+    if (tick && bars.length) {
+      bars = patchLiveCandle(bars, tick, !isDaily);
+    }
+
+    const resolvedDate = bars.length
+      ? bars[bars.length - 1].date
+      : sessions[0]?.date || null;
+
+    // Compute indicators: VWAP (reset per day) for intraday, MA10/20/50 + MA20_Vol for Daily
+    const closes = bars.map((b) => b.close);
+    const vols = bars.map((b) => b.volume);
+    const ma10 = isDaily ? rollingMean(closes, 10) : [];
+    const ma20 = isDaily ? rollingMean(closes, 20) : [];
+    const ma50 = isDaily ? rollingMean(closes, 50) : [];
+    const ma20Vol = isDaily ? rollingMean(vols, 20) : [];
+
+    let vwapDay = '';
+    let cumPv = 0;
+    let cumV = 0;
+    const multiDay = !isDaily && new Set(bars.map((b) => b.date)).size > 1;
+
+    const outBars = bars.map((b, i) => {
+      const mas: Record<string, number | null> = {};
+      if (isDaily) {
+        mas.MA10 = ma10[i] !== null ? Number(ma10[i]!.toFixed(2)) : null;
+        mas.MA20 = ma20[i] !== null ? Number(ma20[i]!.toFixed(2)) : null;
+        mas.MA50 = ma50[i] !== null ? Number(ma50[i]!.toFixed(2)) : null;
+        mas.MA20_Vol = ma20Vol[i] !== null ? Math.round(ma20Vol[i]!) : null;
+      } else {
+        if (b.date !== vwapDay) {
+          vwapDay = b.date;
+          cumPv = 0;
+          cumV = 0;
+        }
+        const tp = (b.high + b.low + b.close) / 3;
+        const v = Math.max(0, b.volume || 0);
+        cumPv += tp * v;
+        cumV += v;
+        mas.VWAP = cumV > 0 ? Number((cumPv / cumV).toFixed(2)) : b.close;
+      }
+
+      return {
+        date: b.date,
+        time: isDaily ? formatDdMmYyyy(b.date) : b.time,
+        dtDisplay: isDaily ? formatDdMmYyyy(b.date) : `${formatDdMmYyyy(b.date)} ${b.time}`,
+        label: makeTradingLabel(b, !isDaily, multiDay),
+        open: Number(b.open.toFixed(2)),
+        high: Number(b.high.toFixed(2)),
+        low: Number(b.low.toFixed(2)),
+        close: Number(b.close.toFixed(2)),
+        volume: Math.round(b.volume || 0),
+        prevClose: i > 0 ? Number(bars[i - 1].close.toFixed(2)) : null,
+        pct:
+          i > 0 && bars[i - 1].close > 0
+            ? Number((((b.close - bars[i - 1].close) / bars[i - 1].close) * 100).toFixed(2))
+            : 0,
+        mas,
+      };
+    });
+
+    const liveTrades = wsMgr.getMatchedTrades(code).slice(0, 250);
+    const liveQuote = tick
+      ? {
+          last: Number(tick.last.toFixed(2)),
+          ref: tick.ref ?? null,
+          ceil: tick.ceil ?? null,
+          floor: tick.floor ?? null,
+          open: tick.open ?? null,
+          high: tick.high ?? null,
+          low: tick.low ?? null,
+          avg: tick.avg ?? null,
+          delta: Number(tick.delta.toFixed(2)),
+          pct: Number(tick.pct.toFixed(2)),
+          volume: Math.round(tick.volume || 0),
+          bids: tick.bids || [],
+          asks: tick.asks || [],
+          time: tick.time || null,
+        }
+      : null;
+
+    res.json({
+      code,
+      deriCode: deriCode || code,
+      tf,
+      isDaily,
+      resolvedDate,
+      resolvedDateDisplay: resolvedDate ? formatDdMmYyyy(resolvedDate) : null,
+      source: tick?.liveSource === 'SSI_WS' ? `${source} + SSI WS` : source,
+      liveWsActive: tick?.liveSource === 'SSI_WS',
+      liveTime: tick?.liveSource === 'SSI_WS' ? tick.time : null,
+      empty: outBars.length === 0,
+      bars: outBars,
+      liveQuote,
+      trades: liveTrades,
+      sessions,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Derivative contract error' });
   }
 });
 

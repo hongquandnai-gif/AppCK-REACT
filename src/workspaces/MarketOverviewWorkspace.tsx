@@ -4,11 +4,13 @@ import {
   BarChart2,
   Globe,
   HeartPulse,
+  Layers,
   LayoutGrid,
   RefreshCw,
 } from 'lucide-react';
 import { ALL_MAIN_INDICES, getVnTreemapColor } from '../shared/constants';
 import { DateInput } from '../components/DateInput';
+import { DerivativesPanel } from '../components/DerivativesPanel';
 import { MarketHealthPanel } from '../components/MarketHealthPanel';
 import { PlotlyChart } from '../components/PlotlyChart';
 import { useMarketStream, useSubscribeSymbols } from '../context/MarketStreamContext';
@@ -119,9 +121,9 @@ export const MarketOverviewWorkspace: React.FC<Props> = ({ isActive = true }) =>
   const { isDark } = useTheme();
   const { liveAuto, ticks, tickVersion, syncVersion } = useMarketStream();
   const today = useMemo(() => vnTodayIso(), []);
-  const [subTab, setSubTab] = useState<'indices' | 'liquidity' | 'treemap' | 'foreign' | 'health'>(
-    'indices'
-  );
+  const [subTab, setSubTab] = useState<
+    'indices' | 'liquidity' | 'treemap' | 'foreign' | 'derivatives' | 'health'
+  >('indices');
 
   // --- Sub-tab 1.1: Indices Live ---
   const [idxDate, setIdxDate] = useState(today);
@@ -662,6 +664,11 @@ export const MarketOverviewWorkspace: React.FC<Props> = ({ isActive = true }) =>
             id: 'foreign',
             label: 'Giao Dịch Nước Ngoài',
             icon: <Globe className="w-3.5 h-3.5" strokeWidth={2} />,
+          },
+          {
+            id: 'derivatives',
+            label: 'Phái Sinh',
+            icon: <Layers className="w-3.5 h-3.5" strokeWidth={2} />,
           },
           {
             id: 'health',
@@ -1294,6 +1301,10 @@ export const MarketOverviewWorkspace: React.FC<Props> = ({ isActive = true }) =>
 
       {subTab === 'foreign' && (
         <ForeignTradingPanel isActive={isActive && subTab === 'foreign'} />
+      )}
+
+      {subTab === 'derivatives' && (
+        <DerivativesPanel isActive={isActive && subTab === 'derivatives'} />
       )}
 
       {subTab === 'health' && (

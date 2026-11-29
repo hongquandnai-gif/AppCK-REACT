@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  patchDerivativeContractWithTick,
+  patchDerivativesOverviewWithTicks,
   patchForeignTradingWithTicks,
   patchIndicesWithTicks,
+  patchIntradayWithLiveTick,
   patchOhlcBarsWithTick,
   patchPortfolioWithTicks,
   patchSectorMaWithTicks,
@@ -434,4 +437,219 @@ test('patchVnIndexImpactWithTicks recalculates exact VNINDEX contribution points
   assert.equal(patched.topNegative[0].symbol, 'FPT');
   assert.equal(patched.topNegative[0].impact, -0.2);
 });
+
+test('patchIntradayWithLiveTick prepends real tick-by-tick trade, updates orderbook, active side vols, and OHLC bar', () => {
+  const prev = {
+    symbol: 'FPT',
+    source: 'VNDirect',
+    tapeSource: 'VPS Real-Time',
+    liveWsActive: false,
+    liveTime: '10:14:58',
+    empty: false,
+    quote: {
+      symbol: 'FPT',
+      last: 90.0,
+      ref: 89.0,
+      ceil: 95.2,
+      floor: 82.8,
+      open: 89.5,
+      high: 90.2,
+      low: 89.2,
+      avg: 89.7,
+      delta: 1.0,
+      pct: 1.12,
+      volume: 1_000_000,
+      fBuyVol: 100_000,
+      fSellVol: 50_000,
+      fRoom: 10_000_000,
+      bids: [{ price: 89.9, vol: 5000 }],
+      asks: [{ price: 90.1, vol: 3000 }],
+    },
+    trades: [
+      {
+        id: 't1',
+        time: '10:14:58',
+        price: 90.0,
+        delta: 1.0,
+        pct: 1.12,
+        vol: 500,
+        cumVol: 1_000_000,
+        side: 'B',
+        source: 'VPS_TAPE',
+      },
+    ],
+    totalTradeCount: 1,
+    buyActiveVol: 500,
+    sellActiveVol: 0,
+    neutralVol: 0,
+    priceLevels: [{ price: 90.0, totalVol: 500, buyVol: 500, sellVol: 0, neutralVol: 0 }],
+    bars: [
+      {
+        date: '2026-11-23',
+        time: '10:15',
+        dtDisplay: '23/11/2026 10:15',
+        label: '10:15',
+        open: 90.0,
+        high: 90.0,
+        low: 90.0,
+        close: 90.0,
+        volume: 1000,
+        prevClose: 89.9,
+        pct: 0.11,
+        _cumVol: 1_000_000,
+      },
+    ],
+  };
+
+  const tick: LiveTickDto = {
+    symbol: 'FPT',
+    last: 90.1,
+    ref: 89.0,
+    delta: 1.1,
+    pct: 1.24,
+    volume: 1_002_500,
+    lastVol: 2500,
+    time: '10:15:04',
+    tradeDate: '2026-11-23',
+    liveSource: 'SSI_WS',
+    side: 'B',
+    bids: [{ price: 90.0, vol: 8000 }],
+    asks: [{ price: 90.2, vol: 4000 }],
+  };
+
+  const next = patchIntradayWithLiveTick(prev, tick, 1);
+  assert.equal(next.liveWsActive, true);
+  assert.equal(next.trades.length, 2);
+  assert.equal(next.trades[0].time, '10:15:04');
+  assert.equal(next.trades[0].price, 90.1);
+  assert.equal(next.trades[0].vol, 2500);
+  assert.equal(next.trades[0].side, 'B');
+  assert.equal(next.totalTradeCount, 2);
+  assert.equal(next.buyActiveVol, 3000);
+  assert.equal(next.priceLevels[0].price, 90.1);
+  assert.equal(next.priceLevels[0].buyVol, 2500);
+  assert.equal(next.quote.bids[0].price, 90.0);
+  assert.equal(next.bars[0].close, 90.1);
+  assert.equal(next.bars[0].volume, 3500);
+
+  // Re-applying identical tick is idempotent (no duplicate trade)
+  const same = patchIntradayWithLiveTick(next, tick, 1);
+  assert.equal(same, next);
+  assert.equal(same.trades.length, 2);
+});
+
+test('patchDerivativesOverviewWithTicks and patchDerivativeContractWithTick update live futures price and Basis', () => {
+  const overview = {
+    source: 'VNDirect',
+    liveWsActive: false,
+    liveTime: null,
+    underlyings: {
+      VN30: { close: 1750.0, delta: 5.0, pct: 0.29, dateDisplay: '23/11/2026' },
+      VN100: null,
+    },
+    contracts: [
+      {
+        code: '41I1GC000',
+        deriCode: 'VN30F1M',
+        group: 'VN30',
+        underlyingSymbol: 'VN30',
+        underlyingPrice: 1750.0,
+        close: 1755.0,
+        ref: 1750.0,
+        open: 1751.0,
+        high: 1756.0,
+        low: 1749.0,
+        delta: 5.0,
+        pct: 0.29,
+        basis: 5.0,
+        basisPct: 0.29,
+        volume: 100_000,
+        bids: [],
+        asks: [],
+      },
+    ],
+    totals: { totalVolume: 100_000 },
+  };
+
+  const next = patchDerivativesOverviewWithTicks(overview, {
+    VN30: {
+      symbol: 'VN30',
+      last: 1752.0,
+      ref: 1745.0,
+      delta: 7.0,
+      pct: 0.4,
+      volume: 200_000_000,
+      time: '14:10:01',
+      liveSource: 'SSI_WS',
+    },
+    '41I1GC000': {
+      symbol: '41I1GC000',
+      last: 1760.5,
+      ref: 1750.0,
+      delta: 10.5,
+      pct: 0.6,
+      volume: 120_500,
+      lastVol: 15,
+      time: '14:10:02',
+      liveSource: 'SSI_WS',
+      exchange: 'DER',
+      bids: [{ price: 1760.4, vol: 45 }],
+      asks: [{ price: 1760.6, vol: 30 }],
+    },
+  });
+
+  assert.equal(next.liveWsActive, true);
+  assert.equal(next.underlyings.VN30.close, 1752.0);
+  assert.equal(next.contracts[0].close, 1760.5);
+  assert.equal(next.contracts[0].basis, 8.5);
+  assert.equal(next.contracts[0].volume, 120_500);
+  assert.equal(next.totals.totalVolume, 120_500);
+
+  const contractDetail = {
+    code: '41I1GC000',
+    tf: '5',
+    isDaily: false,
+    source: 'VNDirect',
+    liveWsActive: false,
+    bars: [
+      {
+        date: '2026-11-23',
+        time: '14:10',
+        dtDisplay: '23/11/2026 14:10',
+        label: '14:10',
+        open: 1759.0,
+        high: 1760.0,
+        low: 1758.5,
+        close: 1759.5,
+        volume: 500,
+        prevClose: 1759.0,
+        pct: 0.03,
+      },
+    ],
+    liveQuote: null,
+    trades: [],
+  };
+
+  const patchedDetail = patchDerivativeContractWithTick(contractDetail, {
+    symbol: '41I1GC000',
+    last: 1760.5,
+    ref: 1750.0,
+    delta: 10.5,
+    pct: 0.6,
+    volume: 120_500,
+    lastVol: 15,
+    time: '14:10:02',
+    tradeDate: '2026-11-23',
+    liveSource: 'SSI_WS',
+    side: 'B',
+    bids: [{ price: 1760.4, vol: 45 }],
+    asks: [{ price: 1760.6, vol: 30 }],
+  });
+
+  assert.equal(patchedDetail.bars[0].close, 1760.5);
+  assert.equal(patchedDetail.trades.length, 1);
+  assert.equal(patchedDetail.trades[0].vol, 15);
+  assert.equal(patchedDetail.liveQuote.bids[0].price, 1760.4);
+});
+
 

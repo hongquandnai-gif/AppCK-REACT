@@ -33,7 +33,64 @@ test('parseSsiPipeTick parses HOSE MAIN frames with exact OHLC, volume, and valu
   assert.equal(tick.fBuyValBil, 55.3922);
   assert.equal(tick.fSellVol, 1762730);
   assert.equal(tick.fSellValBil, 78.8199);
-  assert.equal(tick.fCurrentRoom, 451813390);
+  assert.equal(tick.ceil, 48.15);
+  assert.equal(tick.floor, 41.85);
+  assert.equal(tick.avg, 44.86002);
+  assert.deepEqual(tick.bids, [
+    { price: 45.7, vol: 35100 },
+    { price: 45.65, vol: 16900 },
+    { price: 45.6, vol: 40500 },
+  ]);
+  assert.deepEqual(tick.asks, [
+    { price: 45.75, vol: 3200 },
+    { price: 45.8, vol: 30900 },
+    { price: 45.85, vol: 33400 },
+  ]);
+});
+
+test('parseSsiPipeTick preserves derivative index points (e.g. 41I1GC000) without dividing by 1000', () => {
+  const parts = SAMPLE_HOSE_FPT.split('|');
+  parts[1] = 'S#41I1GC000';
+  parts[2] = '1757.0';
+  parts[3] = '120';
+  parts[4] = '1756.9';
+  parts[5] = '85';
+  parts[6] = '1756.8';
+  parts[7] = '60';
+  parts[22] = '1757.2';
+  parts[23] = '90';
+  parts[24] = '1757.3';
+  parts[25] = '110';
+  parts[26] = '1757.4';
+  parts[27] = '75';
+  parts[42] = '1757.1';
+  parts[43] = '15';
+  parts[44] = '1762.5';
+  parts[45] = 'der';
+  parts[46] = '1733.2';
+  parts[47] = '1749.4';
+  parts[52] = '23.6';
+  parts[53] = '1.36';
+  parts[54] = '262073';
+  parts[55] = '45866094480000';
+  parts[59] = '1854.8';
+  parts[60] = '1612.2';
+  parts[61] = '1733.5';
+  parts[75] = '1738.0';
+  const deriv = parseSsiPipeTick(parts.join('|'));
+  assert.ok(deriv);
+  assert.equal(deriv.symbol, '41I1GC000');
+  assert.equal(deriv.exchange, 'DER');
+  assert.equal(deriv.last, 1757.1);
+  assert.equal(deriv.ref, 1733.5);
+  assert.equal(deriv.ceil, 1854.8);
+  assert.equal(deriv.floor, 1612.2);
+  assert.equal(deriv.delta, 23.6);
+  assert.equal(deriv.pct, 1.36);
+  assert.equal(deriv.volume, 262073);
+  assert.equal(deriv.lastVol, 15);
+  assert.deepEqual(deriv.bids?.[0], { price: 1757, vol: 120 });
+  assert.deepEqual(deriv.asks?.[0], { price: 1757.2, vol: 90 });
 });
 
 test('parseSsiPipeTick ignores ODD_LOT frames so odd-lot volume never corrupts main board', () => {

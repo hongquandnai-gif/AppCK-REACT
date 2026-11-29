@@ -11,6 +11,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Shield,
   Target,
   Trash2,
@@ -59,6 +60,134 @@ interface HoldingItem {
 }
 
 const STORAGE_KEY = 'v11_pro_portfolio_holdings';
+const BACKTEST_STORAGE_KEY = 'v11_pro_backtest_last_inputs';
+
+interface BacktestConfig {
+  btInd: string;
+  btCap: number;
+  btStart: string;
+  btEnd: string;
+  btMaxPos: number;
+  btMaxSec: number;
+  btSl: number;
+  btMaExit: number;
+  btFee: number;
+  btTplus: number;
+  btMode: number;
+  btRs: number;
+  btPivot: number;
+  btVolMult: number;
+  btMinVol: number;
+  btFsec: boolean;
+  btTopSec: number;
+  btUseTp: boolean;
+  btTp: number;
+  btPp: boolean;
+  btDdShield: boolean;
+  btWdd: number;
+  btWstall: number;
+  btDdCancel: number;
+  btClimax: boolean;
+  btClimaxTh: number;
+  btBotFish: boolean;
+  btP200: number;
+  btP52: number;
+}
+
+function getDefaultBacktestConfig(today: string): BacktestConfig {
+  return {
+    btInd: 'Tất cả ngành',
+    btCap: 1_000_000_000,
+    btStart: '2024-10-17',
+    btEnd: today,
+    btMaxPos: 5,
+    btMaxSec: 2,
+    btSl: 7.0,
+    btMaExit: 20,
+    btFee: 0.15,
+    btTplus: 2.5,
+    btMode: 1,
+    btRs: 70,
+    btPivot: 5.0,
+    btVolMult: 1.2,
+    btMinVol: 1_000_000,
+    btFsec: false,
+    btTopSec: 5,
+    btUseTp: false,
+    btTp: 25.0,
+    btPp: true,
+    btDdShield: true,
+    btWdd: 1.0,
+    btWstall: 0.7,
+    btDdCancel: 5.0,
+    btClimax: true,
+    btClimaxTh: 80.0,
+    btBotFish: true,
+    btP200: 20.0,
+    btP52: 70.0,
+  };
+}
+
+function loadBacktestConfig(today: string): BacktestConfig {
+  const defaults = getDefaultBacktestConfig(today);
+  try {
+    const raw = localStorage.getItem(BACKTEST_STORAGE_KEY);
+    if (!raw) return defaults;
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== 'object') return defaults;
+
+    const num = (val: unknown, fallback: number): number =>
+      typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+    const bool = (val: unknown, fallback: boolean): boolean =>
+      typeof val === 'boolean' ? val : fallback;
+    const iso = (val: unknown, fallback: string): string =>
+      typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val) ? val : fallback;
+    const str = (val: unknown, fallback: string): string =>
+      typeof val === 'string' && val.trim().length > 0 ? val : fallback;
+
+    return {
+      btInd: str(p.btInd, defaults.btInd),
+      btCap: num(p.btCap, defaults.btCap),
+      btStart: iso(p.btStart, defaults.btStart),
+      btEnd: iso(p.btEnd, defaults.btEnd),
+      btMaxPos: num(p.btMaxPos, defaults.btMaxPos),
+      btMaxSec: num(p.btMaxSec, defaults.btMaxSec),
+      btSl: num(p.btSl, defaults.btSl),
+      btMaExit: num(p.btMaExit, defaults.btMaExit),
+      btFee: num(p.btFee, defaults.btFee),
+      btTplus: num(p.btTplus, defaults.btTplus),
+      btMode: num(p.btMode, defaults.btMode),
+      btRs: num(p.btRs, defaults.btRs),
+      btPivot: num(p.btPivot, defaults.btPivot),
+      btVolMult: num(p.btVolMult, defaults.btVolMult),
+      btMinVol: num(p.btMinVol, defaults.btMinVol),
+      btFsec: bool(p.btFsec, defaults.btFsec),
+      btTopSec: num(p.btTopSec, defaults.btTopSec),
+      btUseTp: bool(p.btUseTp, defaults.btUseTp),
+      btTp: num(p.btTp, defaults.btTp),
+      btPp: bool(p.btPp, defaults.btPp),
+      btDdShield: bool(p.btDdShield, defaults.btDdShield),
+      btWdd: num(p.btWdd, defaults.btWdd),
+      btWstall: num(p.btWstall, defaults.btWstall),
+      btDdCancel: num(p.btDdCancel, defaults.btDdCancel),
+      btClimax: bool(p.btClimax, defaults.btClimax),
+      btClimaxTh: num(p.btClimaxTh, defaults.btClimaxTh),
+      btBotFish: bool(p.btBotFish, defaults.btBotFish),
+      btP200: num(p.btP200, defaults.btP200),
+      btP52: num(p.btP52, defaults.btP52),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveBacktestConfig(cfg: BacktestConfig): void {
+  try {
+    localStorage.setItem(BACKTEST_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function loadHoldings(): HoldingItem[] {
   try {
@@ -209,48 +338,157 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
   };
 
   // --- 5.2 Hybrid Backtest ---
+  const initialBt = useMemo(() => loadBacktestConfig(today), [today]);
+
+  const [btInd, setBtInd] = useState(initialBt.btInd);
+  const [btCap, setBtCap] = useState(initialBt.btCap);
+  const [btStart, setBtStart] = useState(initialBt.btStart);
+  const [btEnd, setBtEnd] = useState(initialBt.btEnd);
+  const [btMaxPos, setBtMaxPos] = useState(initialBt.btMaxPos);
+  const [btMaxSec, setBtMaxSec] = useState(initialBt.btMaxSec);
+  const [btSl, setBtSl] = useState(initialBt.btSl);
+  const [btMaExit, setBtMaExit] = useState(initialBt.btMaExit);
+  const [btFee, setBtFee] = useState(initialBt.btFee);
+  const [btTplus, setBtTplus] = useState(initialBt.btTplus);
+
+  const [btMode, setBtMode] = useState(initialBt.btMode);
+  const [btRs, setBtRs] = useState(initialBt.btRs);
+  const [btPivot, setBtPivot] = useState(initialBt.btPivot);
+  const [btVolMult, setBtVolMult] = useState(initialBt.btVolMult);
+  const [btMinVol, setBtMinVol] = useState(initialBt.btMinVol);
+  const [btFsec, setBtFsec] = useState(initialBt.btFsec);
+  const [btTopSec, setBtTopSec] = useState(initialBt.btTopSec);
+  const [btUseTp, setBtUseTp] = useState(initialBt.btUseTp);
+  const [btTp, setBtTp] = useState(initialBt.btTp);
+  const [btPp, setBtPp] = useState(initialBt.btPp);
+
+  const [btDdShield, setBtDdShield] = useState(initialBt.btDdShield);
+  const [btWdd, setBtWdd] = useState(initialBt.btWdd);
+  const [btWstall, setBtWstall] = useState(initialBt.btWstall);
+  const [btDdCancel, setBtDdCancel] = useState(initialBt.btDdCancel);
+  const [btClimax, setBtClimax] = useState(initialBt.btClimax);
+  const [btClimaxTh, setBtClimaxTh] = useState(initialBt.btClimaxTh);
+  const [btBotFish, setBtBotFish] = useState(initialBt.btBotFish);
+  const [btP200, setBtP200] = useState(initialBt.btP200);
+  const [btP52, setBtP52] = useState(initialBt.btP52);
+
   const sectorOptions = useMemo(() => {
     const raw = catalog?.industries?.length ? catalog.industries : INDUSTRY_GROUPS;
-    return raw.filter((g) => g !== 'Chỉ số');
-  }, [catalog]);
-  const [btInd, setBtInd] = useState('Tất cả ngành');
+    const list = raw.filter((g) => g !== 'Chỉ số');
+    if (btInd && !list.includes(btInd) && !catalog?.industries?.length) {
+      return [...list, btInd];
+    }
+    return list;
+  }, [catalog, btInd]);
 
   useEffect(() => {
-    if (sectorOptions.length && !sectorOptions.includes(btInd)) {
+    if (catalog?.industries?.length && sectorOptions.length && !sectorOptions.includes(btInd)) {
       setBtInd(sectorOptions[0]);
     }
-  }, [sectorOptions, btInd]);
+  }, [catalog?.industries, sectorOptions, btInd]);
 
-  const [btCap, setBtCap] = useState(1_000_000_000);
-  const [btStart, setBtStart] = useState('2024-10-17');
-  const [btEnd, setBtEnd] = useState(today);
-  const [btMaxPos, setBtMaxPos] = useState(5);
-  const [btMaxSec, setBtMaxSec] = useState(2);
-  const [btSl, setBtSl] = useState(7.0);
-  const [btMaExit, setBtMaExit] = useState(20);
-  const [btFee, setBtFee] = useState(0.15);
-  const [btTplus, setBtTplus] = useState(2.5);
+  const currentBtConfig = useMemo<BacktestConfig>(
+    () => ({
+      btInd,
+      btCap,
+      btStart,
+      btEnd,
+      btMaxPos,
+      btMaxSec,
+      btSl,
+      btMaExit,
+      btFee,
+      btTplus,
+      btMode,
+      btRs,
+      btPivot,
+      btVolMult,
+      btMinVol,
+      btFsec,
+      btTopSec,
+      btUseTp,
+      btTp,
+      btPp,
+      btDdShield,
+      btWdd,
+      btWstall,
+      btDdCancel,
+      btClimax,
+      btClimaxTh,
+      btBotFish,
+      btP200,
+      btP52,
+    }),
+    [
+      btInd,
+      btCap,
+      btStart,
+      btEnd,
+      btMaxPos,
+      btMaxSec,
+      btSl,
+      btMaExit,
+      btFee,
+      btTplus,
+      btMode,
+      btRs,
+      btPivot,
+      btVolMult,
+      btMinVol,
+      btFsec,
+      btTopSec,
+      btUseTp,
+      btTp,
+      btPp,
+      btDdShield,
+      btWdd,
+      btWstall,
+      btDdCancel,
+      btClimax,
+      btClimaxTh,
+      btBotFish,
+      btP200,
+      btP52,
+    ]
+  );
 
-  const [btMode, setBtMode] = useState(1);
-  const [btRs, setBtRs] = useState(70);
-  const [btPivot, setBtPivot] = useState(5.0);
-  const [btVolMult, setBtVolMult] = useState(1.2);
-  const [btMinVol, setBtMinVol] = useState(1_000_000);
-  const [btFsec, setBtFsec] = useState(false);
-  const [btTopSec, setBtTopSec] = useState(5);
-  const [btUseTp, setBtUseTp] = useState(false);
-  const [btTp, setBtTp] = useState(25.0);
-  const [btPp, setBtPp] = useState(true);
+  useEffect(() => {
+    saveBacktestConfig(currentBtConfig);
+  }, [currentBtConfig]);
 
-  const [btDdShield, setBtDdShield] = useState(true);
-  const [btWdd, setBtWdd] = useState(1.0);
-  const [btWstall, setBtWstall] = useState(0.7);
-  const [btDdCancel, setBtDdCancel] = useState(5.0);
-  const [btClimax, setBtClimax] = useState(true);
-  const [btClimaxTh, setBtClimaxTh] = useState(80.0);
-  const [btBotFish, setBtBotFish] = useState(true);
-  const [btP200, setBtP200] = useState(20.0);
-  const [btP52, setBtP52] = useState(70.0);
+  const handleResetBacktestDefaults = () => {
+    const d = getDefaultBacktestConfig(today);
+    setBtInd(d.btInd);
+    setBtCap(d.btCap);
+    setBtStart(d.btStart);
+    setBtEnd(d.btEnd);
+    setBtMaxPos(d.btMaxPos);
+    setBtMaxSec(d.btMaxSec);
+    setBtSl(d.btSl);
+    setBtMaExit(d.btMaExit);
+    setBtFee(d.btFee);
+    setBtTplus(d.btTplus);
+    setBtMode(d.btMode);
+    setBtRs(d.btRs);
+    setBtPivot(d.btPivot);
+    setBtVolMult(d.btVolMult);
+    setBtMinVol(d.btMinVol);
+    setBtFsec(d.btFsec);
+    setBtTopSec(d.btTopSec);
+    setBtUseTp(d.btUseTp);
+    setBtTp(d.btTp);
+    setBtPp(d.btPp);
+    setBtDdShield(d.btDdShield);
+    setBtWdd(d.btWdd);
+    setBtWstall(d.btWstall);
+    setBtDdCancel(d.btDdCancel);
+    setBtClimax(d.btClimax);
+    setBtClimaxTh(d.btClimaxTh);
+    setBtBotFish(d.btBotFish);
+    setBtP200(d.btP200);
+    setBtP52(d.btP52);
+    saveBacktestConfig(d);
+  };
 
   const [btOpenShield, setBtOpenShield] = useState(false);
   const [btRes, setBtRes] = useState<any>(null);
@@ -258,6 +496,7 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
   const [btTableTab, setBtTableTab] = useState<'trades' | 'closed' | 'snapshots'>('trades');
 
   const runBacktest = async () => {
+    saveBacktestConfig(currentBtConfig);
     setBtLoading(true);
     try {
       const resp = await fetch('/api/backtest', {
@@ -1039,10 +1278,24 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
               )}
             </SectionCard>
 
-            <PrimaryButton onClick={runBacktest} loading={btLoading} className="w-full !h-10 text-[13.5px]">
-              {!btLoading && <Play className="w-4 h-4 fill-current" />}
-              Chạy Backtest Hybrid
-            </PrimaryButton>
+            <div className="flex items-center gap-2">
+              <PrimaryButton
+                onClick={runBacktest}
+                loading={btLoading}
+                className="flex-1 !h-10 text-[13.5px]"
+              >
+                {!btLoading && <Play className="w-4 h-4 fill-current" />}
+                Chạy Backtest Hybrid
+              </PrimaryButton>
+              <SecondaryButton
+                onClick={handleResetBacktestDefaults}
+                disabled={btLoading}
+                title="Khôi phục tham số mặc định"
+                className="!h-10 !px-3"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </SecondaryButton>
+            </div>
           </div>
 
           {/* Result column */}
