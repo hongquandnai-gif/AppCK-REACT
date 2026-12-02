@@ -1376,7 +1376,7 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                             <th className="py-2 px-2">Mã</th>
                             <th className="py-2 px-2">Lệnh</th>
                             <th className="py-2 px-2 text-right">Giá</th>
-                            <th className="py-2 px-2 text-right">KL</th>
+                            <th className="py-2 px-2 text-right">KL (lô 100)</th>
                             <th className="py-2 px-2 text-right">Lãi/Lỗ</th>
                             <th className="py-2 px-2">Ghi chú</th>
                             <th className="py-2 px-2">Lý do</th>
@@ -1428,7 +1428,7 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                             <th className="py-2 px-2">Ngày Bán</th>
                             <th className="py-2 px-2 text-right">Giá Mua</th>
                             <th className="py-2 px-2 text-right">Giá Bán</th>
-                            <th className="py-2 px-2 text-right">KL</th>
+                            <th className="py-2 px-2 text-right">KL (lô 100)</th>
                             <th className="py-2 px-2 text-right">Lãi/Lỗ</th>
                             <th className="py-2 px-2 text-right">% Lãi/Lỗ</th>
                             <th className="py-2 px-2">Lý do</th>

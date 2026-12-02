@@ -867,6 +867,13 @@ export interface BacktestParams {
   panic_bot52_thresh: number;
 }
 
+export const BACKTEST_LOT_SIZE = 100;
+
+export function floorToLot(qty: number, lotSize = BACKTEST_LOT_SIZE): number {
+  if (!Number.isFinite(qty) || qty <= 0 || lotSize <= 0) return 0;
+  return Math.floor(Math.floor(qty) / lotSize) * lotSize;
+}
+
 function diffCalendarDays(d1: string, d2: string): number {
   const t1 = Date.parse(`${d1}T00:00:00Z`);
   const t2 = Date.parse(`${d2}T00:00:00Z`);
@@ -1309,8 +1316,10 @@ export function runHybridBacktest(
       const keepRatio = targetExposure === 0 ? 0 : targetEquityVal / totalStockVal;
       for (const [sym, pos] of [...holdings.entries()]) {
         if (keepRatio > 0 && pos.isPowerPlay) continue;
-        const targetQty = Math.floor(pos.qty * keepRatio);
-        const sellQty = pos.qty - targetQty;
+        const prevQty = pos.qty;
+        const rawTargetQty = keepRatio <= 0 ? 0 : floorToLot(prevQty * keepRatio);
+        const sellQty = keepRatio <= 0 ? prevQty : floorToLot(prevQty - rawTargetQty);
+        const targetQty = prevQty - sellQty;
         if (sellQty > 0) {
           const price = pos.lastPrice;
           const proceeds = sellQty * price * 1000 * (1 - p.fee_rate);
@@ -1326,7 +1335,8 @@ export function runHybridBacktest(
           let noteTxt = '';
           if (targetQty > 0) {
             pos.qty = targetQty;
-            noteTxt = `Hạ ${Math.round(100 * (1 - keepRatio))}% (T+${tPlus})`;
+            const actualTrimPct = prevQty > 0 ? Math.round((sellQty / prevQty) * 100) : 100;
+            noteTxt = `Hạ ${actualTrimPct}% (T+${tPlus})`;
           } else {
             holdings.delete(sym);
             noteTxt = `Thoát hết (T+${tPlus})`;
@@ -1494,7 +1504,7 @@ export function runHybridBacktest(
         if ((secCounts.get(cand.sec) || 0) >= p.max_per_sector) continue;
 
         const allocAmt = Math.min(cash, totalNav / p.max_positions, buyPow);
-        const qty = Math.floor(Math.floor(allocAmt / (cand.price * 1000 * (1 + p.fee_rate))) / 100) * 100;
+        const qty = floorToLot(allocAmt / (cand.price * 1000 * (1 + p.fee_rate)));
         const cost = qty * cand.price * 1000 * (1 + p.fee_rate);
 
         if (qty > 0 && cash >= cost) {
