@@ -13,6 +13,7 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  SlidersHorizontal,
   Target,
   Trash2,
   Upload,
@@ -62,6 +63,11 @@ interface HoldingItem {
 const STORAGE_KEY = 'v11_pro_portfolio_holdings';
 const BACKTEST_STORAGE_KEY = 'v11_pro_backtest_last_inputs';
 
+type ExecutionMode = 'next_open' | 'same_close';
+type SizingMode = 'equal' | 'risk_pct' | 'atr_risk';
+type TrailingMode = 'pct' | 'atr';
+type OptimizeObjective = 'calmar' | 'cagr' | 'profit';
+
 interface BacktestConfig {
   btInd: string;
   btCap: number;
@@ -72,6 +78,13 @@ interface BacktestConfig {
   btSl: number;
   btMaExit: number;
   btFee: number;
+  btSellTax: number;
+  btSlippage: number;
+  btExecMode: ExecutionMode;
+  btCheckLimits: boolean;
+  btSizingMode: SizingMode;
+  btRiskPct: number;
+  btAtrMult: number;
   btTplus: number;
   btMode: number;
   btRs: number;
@@ -82,6 +95,12 @@ interface BacktestConfig {
   btTopSec: number;
   btUseTp: boolean;
   btTp: number;
+  btPartialTp: number;
+  btUseBe: boolean;
+  btBeTrigger: number;
+  btUseTrail: boolean;
+  btTrailMode: TrailingMode;
+  btTrailVal: number;
   btPp: boolean;
   btDdShield: boolean;
   btWdd: number;
@@ -94,6 +113,59 @@ interface BacktestConfig {
   btP52: number;
 }
 
+interface OptimizeRow {
+  rank: number;
+  params: {
+    stopLossPct: number;
+    maExit: number;
+    minRs: number;
+    maxPositions: number;
+    sizingMode: SizingMode;
+  };
+  inSample: {
+    profit: number;
+    profitPct: number;
+    cagr: number;
+    maxDd: number;
+    winRate: number;
+    totalTrades: number;
+    calmar: number;
+  };
+  outOfSample: {
+    profit: number;
+    profitPct: number;
+    cagr: number;
+    maxDd: number;
+    winRate: number;
+    totalTrades: number;
+    calmar: number;
+  };
+  stability: 'Bền vững' | 'Trung bình' | 'Nguy cơ quá khớp' | 'Ít lệnh';
+  score: number;
+}
+
+interface OptimizeResponse {
+  splitDate: string;
+  isStart: string;
+  isEnd: string;
+  oosStart: string;
+  oosEnd: string;
+  isDays: number;
+  oosDays: number;
+  inSamplePct: number;
+  objective: OptimizeObjective;
+  totalCombos: number;
+  elapsedMs: number;
+  results: OptimizeRow[];
+  error?: string;
+}
+
+const SIZING_LABELS: Record<SizingMode, string> = {
+  equal: 'Chia đều',
+  risk_pct: '% Rủi ro',
+  atr_risk: 'ATR14',
+};
+
 function getDefaultBacktestConfig(today: string): BacktestConfig {
   return {
     btInd: 'Tất cả ngành',
@@ -105,6 +177,13 @@ function getDefaultBacktestConfig(today: string): BacktestConfig {
     btSl: 7.0,
     btMaExit: 20,
     btFee: 0.15,
+    btSellTax: 0.1,
+    btSlippage: 0.1,
+    btExecMode: 'next_open',
+    btCheckLimits: true,
+    btSizingMode: 'equal',
+    btRiskPct: 1.5,
+    btAtrMult: 2.0,
     btTplus: 2.5,
     btMode: 1,
     btRs: 70,
@@ -115,6 +194,12 @@ function getDefaultBacktestConfig(today: string): BacktestConfig {
     btTopSec: 5,
     btUseTp: false,
     btTp: 25.0,
+    btPartialTp: 50,
+    btUseBe: false,
+    btBeTrigger: 8.0,
+    btUseTrail: false,
+    btTrailMode: 'pct',
+    btTrailVal: 8.0,
     btPp: true,
     btDdShield: true,
     btWdd: 1.0,
@@ -144,6 +229,12 @@ function loadBacktestConfig(today: string): BacktestConfig {
       typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val) ? val : fallback;
     const str = (val: unknown, fallback: string): string =>
       typeof val === 'string' && val.trim().length > 0 ? val : fallback;
+    const execMode = (val: unknown, fallback: ExecutionMode): ExecutionMode =>
+      val === 'next_open' || val === 'same_close' ? val : fallback;
+    const sizingMode = (val: unknown, fallback: SizingMode): SizingMode =>
+      val === 'equal' || val === 'risk_pct' || val === 'atr_risk' ? val : fallback;
+    const trailMode = (val: unknown, fallback: TrailingMode): TrailingMode =>
+      val === 'pct' || val === 'atr' ? val : fallback;
 
     return {
       btInd: str(p.btInd, defaults.btInd),
@@ -155,6 +246,13 @@ function loadBacktestConfig(today: string): BacktestConfig {
       btSl: num(p.btSl, defaults.btSl),
       btMaExit: num(p.btMaExit, defaults.btMaExit),
       btFee: num(p.btFee, defaults.btFee),
+      btSellTax: num(p.btSellTax, defaults.btSellTax),
+      btSlippage: num(p.btSlippage, defaults.btSlippage),
+      btExecMode: execMode(p.btExecMode, defaults.btExecMode),
+      btCheckLimits: bool(p.btCheckLimits, defaults.btCheckLimits),
+      btSizingMode: sizingMode(p.btSizingMode, defaults.btSizingMode),
+      btRiskPct: num(p.btRiskPct, defaults.btRiskPct),
+      btAtrMult: num(p.btAtrMult, defaults.btAtrMult),
       btTplus: num(p.btTplus, defaults.btTplus),
       btMode: num(p.btMode, defaults.btMode),
       btRs: num(p.btRs, defaults.btRs),
@@ -165,6 +263,12 @@ function loadBacktestConfig(today: string): BacktestConfig {
       btTopSec: num(p.btTopSec, defaults.btTopSec),
       btUseTp: bool(p.btUseTp, defaults.btUseTp),
       btTp: num(p.btTp, defaults.btTp),
+      btPartialTp: num(p.btPartialTp, defaults.btPartialTp),
+      btUseBe: bool(p.btUseBe, defaults.btUseBe),
+      btBeTrigger: num(p.btBeTrigger, defaults.btBeTrigger),
+      btUseTrail: bool(p.btUseTrail, defaults.btUseTrail),
+      btTrailMode: trailMode(p.btTrailMode, defaults.btTrailMode),
+      btTrailVal: num(p.btTrailVal, defaults.btTrailVal),
       btPp: bool(p.btPp, defaults.btPp),
       btDdShield: bool(p.btDdShield, defaults.btDdShield),
       btWdd: num(p.btWdd, defaults.btWdd),
@@ -187,6 +291,53 @@ function saveBacktestConfig(cfg: BacktestConfig): void {
   } catch {
     // ignore storage quota errors
   }
+}
+
+function buildBacktestApiBody(cfg: BacktestConfig) {
+  return {
+    industry: cfg.btInd,
+    initialCapital: cfg.btCap,
+    startDate: cfg.btStart,
+    endDate: cfg.btEnd,
+    maxPositions: cfg.btMaxPos,
+    maxPerSector: cfg.btMaxSec,
+    stopLossPct: cfg.btSl,
+    maExit: cfg.btMaExit,
+    feePct: cfg.btFee,
+    sellTaxPct: cfg.btSellTax,
+    slippagePct: cfg.btSlippage,
+    executionMode: cfg.btExecMode,
+    checkPriceLimits: cfg.btCheckLimits,
+    sizingMode: cfg.btSizingMode,
+    riskPerTradePct: cfg.btRiskPct,
+    atrStopMult: cfg.btAtrMult,
+    tPlus: cfg.btTplus,
+    entryMode: cfg.btMode,
+    minRs: cfg.btRs,
+    maxPivotPct: cfg.btPivot,
+    volMult: cfg.btVolMult,
+    minVol: cfg.btMinVol,
+    filterTopSectors: cfg.btFsec,
+    topSectors: cfg.btTopSec,
+    useTakeProfit: cfg.btUseTp,
+    takeProfitPct: cfg.btTp,
+    partialTpPct: cfg.btPartialTp,
+    useBreakeven: cfg.btUseBe,
+    breakevenTriggerPct: cfg.btBeTrigger,
+    useTrailingStop: cfg.btUseTrail,
+    trailingMode: cfg.btTrailMode,
+    trailingValue: cfg.btTrailVal,
+    usePowerPlay: cfg.btPp,
+    useDdShield: cfg.btDdShield,
+    wDd: cfg.btWdd,
+    wStall: cfg.btWstall,
+    ddCancelPct: cfg.btDdCancel,
+    useTopClimax: cfg.btClimax,
+    climaxBreadthThresh: cfg.btClimaxTh,
+    useBottomFishing: cfg.btBotFish,
+    panicMa200Thresh: cfg.btP200,
+    panicBot52Thresh: cfg.btP52,
+  };
 }
 
 function loadHoldings(): HoldingItem[] {
@@ -349,6 +500,13 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
   const [btSl, setBtSl] = useState(initialBt.btSl);
   const [btMaExit, setBtMaExit] = useState(initialBt.btMaExit);
   const [btFee, setBtFee] = useState(initialBt.btFee);
+  const [btSellTax, setBtSellTax] = useState(initialBt.btSellTax);
+  const [btSlippage, setBtSlippage] = useState(initialBt.btSlippage);
+  const [btExecMode, setBtExecMode] = useState<ExecutionMode>(initialBt.btExecMode);
+  const [btCheckLimits, setBtCheckLimits] = useState(initialBt.btCheckLimits);
+  const [btSizingMode, setBtSizingMode] = useState<SizingMode>(initialBt.btSizingMode);
+  const [btRiskPct, setBtRiskPct] = useState(initialBt.btRiskPct);
+  const [btAtrMult, setBtAtrMult] = useState(initialBt.btAtrMult);
   const [btTplus, setBtTplus] = useState(initialBt.btTplus);
 
   const [btMode, setBtMode] = useState(initialBt.btMode);
@@ -360,6 +518,12 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
   const [btTopSec, setBtTopSec] = useState(initialBt.btTopSec);
   const [btUseTp, setBtUseTp] = useState(initialBt.btUseTp);
   const [btTp, setBtTp] = useState(initialBt.btTp);
+  const [btPartialTp, setBtPartialTp] = useState(initialBt.btPartialTp);
+  const [btUseBe, setBtUseBe] = useState(initialBt.btUseBe);
+  const [btBeTrigger, setBtBeTrigger] = useState(initialBt.btBeTrigger);
+  const [btUseTrail, setBtUseTrail] = useState(initialBt.btUseTrail);
+  const [btTrailMode, setBtTrailMode] = useState<TrailingMode>(initialBt.btTrailMode);
+  const [btTrailVal, setBtTrailVal] = useState(initialBt.btTrailVal);
   const [btPp, setBtPp] = useState(initialBt.btPp);
 
   const [btDdShield, setBtDdShield] = useState(initialBt.btDdShield);
@@ -398,6 +562,13 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
       btSl,
       btMaExit,
       btFee,
+      btSellTax,
+      btSlippage,
+      btExecMode,
+      btCheckLimits,
+      btSizingMode,
+      btRiskPct,
+      btAtrMult,
       btTplus,
       btMode,
       btRs,
@@ -408,6 +579,12 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
       btTopSec,
       btUseTp,
       btTp,
+      btPartialTp,
+      btUseBe,
+      btBeTrigger,
+      btUseTrail,
+      btTrailMode,
+      btTrailVal,
       btPp,
       btDdShield,
       btWdd,
@@ -429,6 +606,13 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
       btSl,
       btMaExit,
       btFee,
+      btSellTax,
+      btSlippage,
+      btExecMode,
+      btCheckLimits,
+      btSizingMode,
+      btRiskPct,
+      btAtrMult,
       btTplus,
       btMode,
       btRs,
@@ -439,6 +623,12 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
       btTopSec,
       btUseTp,
       btTp,
+      btPartialTp,
+      btUseBe,
+      btBeTrigger,
+      btUseTrail,
+      btTrailMode,
+      btTrailVal,
       btPp,
       btDdShield,
       btWdd,
@@ -467,6 +657,13 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
     setBtSl(d.btSl);
     setBtMaExit(d.btMaExit);
     setBtFee(d.btFee);
+    setBtSellTax(d.btSellTax);
+    setBtSlippage(d.btSlippage);
+    setBtExecMode(d.btExecMode);
+    setBtCheckLimits(d.btCheckLimits);
+    setBtSizingMode(d.btSizingMode);
+    setBtRiskPct(d.btRiskPct);
+    setBtAtrMult(d.btAtrMult);
     setBtTplus(d.btTplus);
     setBtMode(d.btMode);
     setBtRs(d.btRs);
@@ -477,6 +674,12 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
     setBtTopSec(d.btTopSec);
     setBtUseTp(d.btUseTp);
     setBtTp(d.btTp);
+    setBtPartialTp(d.btPartialTp);
+    setBtUseBe(d.btUseBe);
+    setBtBeTrigger(d.btBeTrigger);
+    setBtUseTrail(d.btUseTrail);
+    setBtTrailMode(d.btTrailMode);
+    setBtTrailVal(d.btTrailVal);
     setBtPp(d.btPp);
     setBtDdShield(d.btDdShield);
     setBtWdd(d.btWdd);
@@ -493,51 +696,136 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
   const [btOpenShield, setBtOpenShield] = useState(false);
   const [btRes, setBtRes] = useState<any>(null);
   const [btLoading, setBtLoading] = useState(false);
-  const [btTableTab, setBtTableTab] = useState<'trades' | 'closed' | 'snapshots'>('trades');
+  const [btError, setBtError] = useState<string | null>(null);
+  const [btTableTab, setBtTableTab] = useState<'trades' | 'closed' | 'snapshots' | 'optimize'>('trades');
 
-  const runBacktest = async () => {
-    saveBacktestConfig(currentBtConfig);
+  // --- 5.3 Grid Search + Out-of-Sample Optimizer ---
+  const [optInSamplePct, setOptInSamplePct] = useState<number>(70);
+  const [optObjective, setOptObjective] = useState<OptimizeObjective>('calmar');
+  const [optSlList, setOptSlList] = useState<number[]>([5, 7, 10]);
+  const [optMaList, setOptMaList] = useState<number[]>([10, 20, 50]);
+  const [optRsList, setOptRsList] = useState<number[]>([70, 80]);
+  const [optMaxPosList, setOptMaxPosList] = useState<number[]>([5]);
+  const [optSizingList, setOptSizingList] = useState<SizingMode[]>(['equal', 'atr_risk']);
+  const [optLoading, setOptLoading] = useState(false);
+  const [optError, setOptError] = useState<string | null>(null);
+  const [optRes, setOptRes] = useState<OptimizeResponse | null>(null);
+  const [optAppliedNotice, setOptAppliedNotice] = useState<string | null>(null);
+
+  const optComboCount =
+    optSlList.length *
+    optMaList.length *
+    optRsList.length *
+    optMaxPosList.length *
+    optSizingList.length;
+
+  const toggleNumOption = (
+    val: number,
+    list: number[],
+    setter: React.Dispatch<React.SetStateAction<number[]>>
+  ) => {
+    if (list.includes(val)) {
+      if (list.length <= 1) return;
+      setter(list.filter((x) => x !== val));
+    } else {
+      setter([...list, val].sort((a, b) => a - b));
+    }
+  };
+
+  const toggleSizingOption = (val: SizingMode) => {
+    if (optSizingList.includes(val)) {
+      if (optSizingList.length <= 1) return;
+      setOptSizingList(optSizingList.filter((x) => x !== val));
+    } else {
+      setOptSizingList([...optSizingList, val]);
+    }
+  };
+
+  const runBacktestWithConfig = async (cfg: BacktestConfig) => {
+    saveBacktestConfig(cfg);
     setBtLoading(true);
+    setBtError(null);
     try {
       const resp = await fetch('/api/backtest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          industry: btInd,
-          initialCapital: btCap,
-          startDate: btStart,
-          endDate: btEnd,
-          maxPositions: btMaxPos,
-          maxPerSector: btMaxSec,
-          stopLossPct: btSl,
-          maExit: btMaExit,
-          feePct: btFee,
-          tPlus: btTplus,
-          entryMode: btMode,
-          minRs: btRs,
-          maxPivotPct: btPivot,
-          volMult: btVolMult,
-          minVol: btMinVol,
-          filterTopSectors: btFsec,
-          topSectors: btTopSec,
-          useTakeProfit: btUseTp,
-          takeProfitPct: btTp,
-          usePowerPlay: btPp,
-          useDdShield: btDdShield,
-          wDd: btWdd,
-          wStall: btWstall,
-          ddCancelPct: btDdCancel,
-          useTopClimax: btClimax,
-          climaxBreadthThresh: btClimaxTh,
-          useBottomFishing: btBotFish,
-          panicMa200Thresh: btP200,
-          panicBot52Thresh: btP52,
-        }),
+        body: JSON.stringify(buildBacktestApiBody(cfg)),
       });
-      if (resp.ok) setBtRes(await resp.json());
+      const data = await resp.json();
+      if (!resp.ok) {
+        setBtError(data?.error || 'Lỗi chạy mô phỏng Backtest.');
+      } else {
+        setBtRes(data);
+        if (data.empty) {
+          setBtError('Không đủ dữ liệu lịch sử trong khoảng ngày đã chọn.');
+        }
+      }
+    } catch (err: any) {
+      setBtError(err?.message || 'Không thể kết nối máy chủ Backtest.');
     } finally {
       setBtLoading(false);
     }
+  };
+
+  const runBacktest = () => runBacktestWithConfig(currentBtConfig);
+
+  const runGridOptimize = async () => {
+    if (optComboCount < 1 || optComboCount > 64) return;
+    saveBacktestConfig(currentBtConfig);
+    setOptLoading(true);
+    setOptError(null);
+    setOptAppliedNotice(null);
+    try {
+      const resp = await fetch('/api/backtest/optimize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...buildBacktestApiBody(currentBtConfig),
+          optimize: {
+            inSamplePct: optInSamplePct,
+            objective: optObjective,
+            stopLossList: optSlList,
+            maExitList: optMaList,
+            minRsList: optRsList,
+            maxPositionsList: optMaxPosList,
+            sizingModeList: optSizingList,
+            maxCombos: 64,
+          },
+        }),
+      });
+      const data: OptimizeResponse & { error?: string } = await resp.json();
+      if (!resp.ok) {
+        setOptError(data?.error || 'Lỗi chạy tối ưu hóa Grid Search.');
+      } else {
+        setOptRes(data);
+        if (data.error) setOptError(data.error);
+      }
+    } catch (err: any) {
+      setOptError(err?.message || 'Không thể kết nối máy chủ tối ưu hóa.');
+    } finally {
+      setOptLoading(false);
+    }
+  };
+
+  const handleApplyOptimizeRow = (row: OptimizeRow) => {
+    const nextCfg: BacktestConfig = {
+      ...currentBtConfig,
+      btSl: row.params.stopLossPct,
+      btMaExit: row.params.maExit,
+      btRs: row.params.minRs,
+      btMaxPos: row.params.maxPositions,
+      btSizingMode: row.params.sizingMode,
+    };
+    setBtSl(nextCfg.btSl);
+    setBtMaExit(nextCfg.btMaExit);
+    setBtRs(nextCfg.btRs);
+    setBtMaxPos(nextCfg.btMaxPos);
+    setBtSizingMode(nextCfg.btSizingMode);
+    setOptAppliedNotice(
+      `Đã áp dụng cấu hình #${row.rank}: SL ${row.params.stopLossPct}% · MA${row.params.maExit} · RS≥${row.params.minRs} · ${row.params.maxPositions} mã · ${SIZING_LABELS[row.params.sizingMode]}`
+    );
+    setBtTableTab('trades');
+    void runBacktestWithConfig(nextCfg);
   };
 
   const equityPlot = useMemo(() => {
@@ -1021,7 +1309,7 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                     className={inputCls}
                   />
                 </FieldLabel>
-                <FieldLabel label="Phí+Thuế (%)">
+                <FieldLabel label="Phí mỗi chiều (%)">
                   <input
                     type="number"
                     min={0}
@@ -1029,6 +1317,28 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                     step={0.05}
                     value={btFee}
                     onChange={(e) => setBtFee(Number(e.target.value))}
+                    className={inputCls}
+                  />
+                </FieldLabel>
+                <FieldLabel label="Thuế bán VN (%)">
+                  <input
+                    type="number"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={btSellTax}
+                    onChange={(e) => setBtSellTax(Number(e.target.value))}
+                    className={inputCls}
+                  />
+                </FieldLabel>
+                <FieldLabel label="Trượt giá (%)">
+                  <input
+                    type="number"
+                    min={0}
+                    max={3}
+                    step={0.05}
+                    value={btSlippage}
+                    onChange={(e) => setBtSlippage(Number(e.target.value))}
                     className={inputCls}
                   />
                 </FieldLabel>
@@ -1043,6 +1353,66 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                     className={inputCls}
                   />
                 </FieldLabel>
+              </div>
+              <FieldLabel label="Cơ chế khớp lệnh">
+                <select
+                  value={btExecMode}
+                  onChange={(e) => setBtExecMode(e.target.value as ExecutionMode)}
+                  className={inputCls}
+                >
+                  <option value="next_open">Mở cửa T+1 (Chuẩn thực tế)</option>
+                  <option value="same_close">Đóng cửa ATC cùng phiên</option>
+                </select>
+              </FieldLabel>
+              <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={btCheckLimits}
+                  onChange={(e) => setBtCheckLimits(e.target.checked)}
+                  className="w-4 h-4 rounded accent-sky-600"
+                />
+                Chặn khớp ảo khi khóa trần / khóa sàn
+              </label>
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <FieldLabel label="Phương pháp đi vốn (lô 100)">
+                  <select
+                    value={btSizingMode}
+                    onChange={(e) => setBtSizingMode(e.target.value as SizingMode)}
+                    className={inputCls}
+                  >
+                    <option value="equal">Chia đều NAV theo số mã tối đa</option>
+                    <option value="risk_pct">Theo % Rủi ro NAV / Cắt lỗ</option>
+                    <option value="atr_risk">Theo biến động ATR14 (% Rủi ro)</option>
+                  </select>
+                </FieldLabel>
+                {btSizingMode !== 'equal' && (
+                  <div className={btSizingMode === 'atr_risk' ? 'grid grid-cols-2 gap-2' : ''}>
+                    <FieldLabel label="% Rủi ro / lệnh">
+                      <input
+                        type="number"
+                        min={0.2}
+                        max={10}
+                        step={0.1}
+                        value={btRiskPct}
+                        onChange={(e) => setBtRiskPct(Number(e.target.value))}
+                        className={inputCls}
+                      />
+                    </FieldLabel>
+                    {btSizingMode === 'atr_risk' && (
+                      <FieldLabel label="Hệ số dừng ATR">
+                        <input
+                          type="number"
+                          min={0.5}
+                          max={6}
+                          step={0.25}
+                          value={btAtrMult}
+                          onChange={(e) => setBtAtrMult(Number(e.target.value))}
+                          className={inputCls}
+                        />
+                      </FieldLabel>
+                    )}
+                  </div>
+                )}
               </div>
             </SectionCard>
 
@@ -1127,36 +1497,116 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                   />
                 </FieldLabel>
               )}
-              <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={btUseTp}
-                  onChange={(e) => setBtUseTp(e.target.checked)}
-                  className="w-4 h-4 rounded accent-sky-600"
-                />
-                Chốt lời chủ động
-              </label>
-              {btUseTp && (
-                <FieldLabel label="Mức chốt lời (%)">
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
-                    type="number"
-                    min={5}
-                    max={200}
-                    value={btTp}
-                    onChange={(e) => setBtTp(Number(e.target.value))}
-                    className={inputCls}
+                    type="checkbox"
+                    checked={btUseTp}
+                    onChange={(e) => setBtUseTp(e.target.checked)}
+                    className="w-4 h-4 rounded accent-sky-600"
                   />
-                </FieldLabel>
-              )}
-              <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={btPp}
-                  onChange={(e) => setBtPp(e.target.checked)}
-                  className="w-4 h-4 rounded accent-sky-600"
-                />
-                Power Play (Giữ MA50 khi lãi ≥ 20%)
-              </label>
+                  Chốt lời chủ động (theo lô 100)
+                </label>
+                {btUseTp && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <FieldLabel label="Mức chốt lời (%)">
+                      <input
+                        type="number"
+                        min={5}
+                        max={200}
+                        value={btTp}
+                        onChange={(e) => setBtTp(Number(e.target.value))}
+                        className={inputCls}
+                      />
+                    </FieldLabel>
+                    <FieldLabel label="Tỷ lệ chốt đợt 1 (%)">
+                      <select
+                        value={btPartialTp}
+                        onChange={(e) => setBtPartialTp(Number(e.target.value))}
+                        className={inputCls}
+                      >
+                        <option value={30}>30% vị thế</option>
+                        <option value={50}>50% vị thế</option>
+                        <option value={70}>70% vị thế</option>
+                        <option value={100}>100% (thoát hết)</option>
+                      </select>
+                    </FieldLabel>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={btUseBe}
+                    onChange={(e) => setBtUseBe(e.target.checked)}
+                    className="w-4 h-4 rounded accent-sky-600"
+                  />
+                  Tự động dời cắt lỗ về hòa vốn
+                </label>
+                {btUseBe && (
+                  <FieldLabel label="Kích hoạt khi lãi ≥ (%)">
+                    <input
+                      type="number"
+                      min={2}
+                      max={50}
+                      step={0.5}
+                      value={btBeTrigger}
+                      onChange={(e) => setBtBeTrigger(Number(e.target.value))}
+                      className={inputCls}
+                    />
+                  </FieldLabel>
+                )}
+
+                <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={btUseTrail}
+                    onChange={(e) => setBtUseTrail(e.target.checked)}
+                    className="w-4 h-4 rounded accent-sky-600"
+                  />
+                  Trailing Stop bám đỉnh
+                </label>
+                {btUseTrail && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <FieldLabel label="Kiểu Trailing">
+                      <select
+                        value={btTrailMode}
+                        onChange={(e) => {
+                          const next = e.target.value as TrailingMode;
+                          setBtTrailMode(next);
+                          if (next === 'atr' && btTrailVal > 5) setBtTrailVal(2.5);
+                          if (next === 'pct' && btTrailVal <= 5) setBtTrailVal(8.0);
+                        }}
+                        className={inputCls}
+                      >
+                        <option value="pct">% từ đỉnh giá</option>
+                        <option value="atr">Hệ số ATR14</option>
+                      </select>
+                    </FieldLabel>
+                    <FieldLabel label={btTrailMode === 'atr' ? 'Biên (× ATR)' : 'Biên kéo (%)'}>
+                      <input
+                        type="number"
+                        min={btTrailMode === 'atr' ? 0.5 : 2}
+                        max={btTrailMode === 'atr' ? 6 : 30}
+                        step={btTrailMode === 'atr' ? 0.25 : 0.5}
+                        value={btTrailVal}
+                        onChange={(e) => setBtTrailVal(Number(e.target.value))}
+                        className={inputCls}
+                      />
+                    </FieldLabel>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-[12.5px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={btPp}
+                    onChange={(e) => setBtPp(e.target.checked)}
+                    className="w-4 h-4 rounded accent-sky-600"
+                  />
+                  Power Play (Giữ MA50 khi lãi ≥ 20%)
+                </label>
+              </div>
             </SectionCard>
 
             <SectionCard>
@@ -1304,6 +1754,25 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
               <LoadingBar text="Đang tải dữ liệu lịch sử toàn sàn từ SSI và chạy mô phỏng chiến lược Hybrid..." />
             )}
 
+            {btError && !btLoading && (
+              <div className="px-3.5 py-2.5 rounded-xl text-[13px] border bg-red-50 dark:bg-red-950/35 border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-200">
+                {btError}
+              </div>
+            )}
+
+            {optAppliedNotice && (
+              <div className="px-3.5 py-2 rounded-xl text-[12.5px] border bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/60 text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+                <span>{optAppliedNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setOptAppliedNotice(null)}
+                  className="text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Đóng
+                </button>
+              </div>
+            )}
+
             {btRes && !btRes.empty && (
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
@@ -1326,7 +1795,7 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                   <MetricCard
                     label="Tỷ Lệ Thắng"
                     value={`${fmtNum(btRes.stats.winRate, 1)}%`}
-                    delta={`${btRes.stats.totalTrades} lệnh`}
+                    delta={`${btRes.stats.totalTrades} vòng`}
                   />
                   <MetricCard
                     label="Tài Sản Cuối"
@@ -1343,198 +1812,523 @@ export const PortfolioBacktestWorkspace: React.FC<Props> = ({ isActive = true })
                     <PlotlyChart data={equityPlot.data} layout={equityPlot.layout} height={470} />
                   </SectionCard>
                 )}
-
-                <div>
-                  <SubTabs
-                    active={btTableTab}
-                    onChange={(id) => setBtTableTab(id as any)}
-                    tabs={[
-                      {
-                        id: 'trades',
-                        label: `Sổ Lệnh Chi Tiết (${btRes.trades.length})`,
-                        icon: <ListOrdered className="w-3.5 h-3.5" strokeWidth={2} />,
-                      },
-                      {
-                        id: 'closed',
-                        label: `Deal Đã Đóng (${btRes.closed.length})`,
-                        icon: <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={2} />,
-                      },
-                      {
-                        id: 'snapshots',
-                        label: `Lịch Sử Tài Sản (${btRes.snapshots.length})`,
-                        icon: <LineChart className="w-3.5 h-3.5" strokeWidth={2} />,
-                      },
-                    ]}
-                  />
-
-                  <SectionCard className="p-2 overflow-auto max-h-[520px]">
-                    {btTableTab === 'trades' && (
-                      <table className="w-full text-[12.5px] border-collapse">
-                        <thead className={tableHeadCls}>
-                          <tr className="text-left">
-                            <th className="py-2 px-2">Ngày</th>
-                            <th className="py-2 px-2">Mã</th>
-                            <th className="py-2 px-2">Lệnh</th>
-                            <th className="py-2 px-2 text-right">Giá</th>
-                            <th className="py-2 px-2 text-right">KL (lô 100)</th>
-                            <th className="py-2 px-2 text-right">Lãi/Lỗ</th>
-                            <th className="py-2 px-2">Ghi chú</th>
-                            <th className="py-2 px-2">Lý do</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                          {btRes.trades.map((t: any, i: number) => (
-                            <tr key={i} className={tableRowCls}>
-                              <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
-                                {t.date}
-                              </td>
-                              <td className="py-1.5 px-2 font-bold font-mono text-slate-900 dark:text-slate-100">
-                                {t.symbol}
-                              </td>
-                              <td className={`py-1.5 px-2 ${colorStatusClass(t.side)}`}>
-                                {t.side}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                                {fmtNum(t.price, 2)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtInt(t.qty)}
-                              </td>
-                              <td
-                                className={`py-1.5 px-2 text-right font-mono tabular-nums ${colorSignedClass(
-                                  t.pnl
-                                )}`}
-                              >
-                                {fmtSignedInt(t.pnl)}
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-500 dark:text-slate-400">
-                                {t.note}
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
-                                {t.reason}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-
-                    {btTableTab === 'closed' && (
-                      <table className="w-full text-[12.5px] border-collapse">
-                        <thead className={tableHeadCls}>
-                          <tr className="text-left">
-                            <th className="py-2 px-2">Mã</th>
-                            <th className="py-2 px-2">Ngày Mua</th>
-                            <th className="py-2 px-2">Ngày Bán</th>
-                            <th className="py-2 px-2 text-right">Giá Mua</th>
-                            <th className="py-2 px-2 text-right">Giá Bán</th>
-                            <th className="py-2 px-2 text-right">KL (lô 100)</th>
-                            <th className="py-2 px-2 text-right">Lãi/Lỗ</th>
-                            <th className="py-2 px-2 text-right">% Lãi/Lỗ</th>
-                            <th className="py-2 px-2">Lý do</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                          {btRes.closed.map((c: any, i: number) => (
-                            <tr key={i} className={tableRowCls}>
-                              <td className="py-1.5 px-2 font-bold font-mono text-slate-900 dark:text-slate-100">
-                                {c.symbol}
-                              </td>
-                              <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
-                                {fmtIsoToDdMmYyyy(c.buyDate)}
-                              </td>
-                              <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
-                                {fmtIsoToDdMmYyyy(c.sellDate)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                                {fmtNum(c.buyPrice, 2)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                                {fmtNum(c.sellPrice, 2)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtInt(c.qty)}
-                              </td>
-                              <td
-                                className={`py-1.5 px-2 text-right font-mono tabular-nums ${colorSignedClass(
-                                  c.pnl
-                                )}`}
-                              >
-                                {fmtSignedInt(c.pnl)}
-                              </td>
-                              <td
-                                className={`py-1.5 px-2 text-right font-mono tabular-nums ${colorSignedClass(
-                                  c.pnlPct
-                                )}`}
-                              >
-                                {fmtSigned(c.pnlPct, 2, '%')}
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
-                                {c.reason}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-
-                    {btTableTab === 'snapshots' && (
-                      <table className="w-full text-[12.5px] border-collapse">
-                        <thead className={tableHeadCls}>
-                          <tr className="text-left">
-                            <th className="py-2 px-2">Ngày</th>
-                            <th className="py-2 px-2 text-right">Tổng NAV</th>
-                            <th className="py-2 px-2 text-right">Tiền Mặt</th>
-                            <th className="py-2 px-2 text-right">Tiền Chờ Về</th>
-                            <th className="py-2 px-2 text-right">Giá Trị CP</th>
-                            <th className="py-2 px-2 text-right">Risk Score</th>
-                            <th className="py-2 px-2 text-right">% &gt; MA200</th>
-                            <th className="py-2 px-2">Danh Mục Nắm Giữ</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                          {btRes.snapshots.map((s: any, i: number) => (
-                            <tr key={i} className={tableRowCls}>
-                              <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
-                                {s.date}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                                {fmtInt(s.totalNav)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtInt(s.cash)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtInt(s.pendingCash)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtInt(s.stockVal)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtNum(s.riskScore, 1)}
-                              </td>
-                              <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {fmtNum(s.pctAboveMa200, 1)}%
-                              </td>
-                              <td className="py-1.5 px-2 font-mono text-slate-600 dark:text-slate-300">
-                                {s.holdings || '—'}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </SectionCard>
-                </div>
               </>
             )}
 
-            {!btRes && !btLoading && (
-              <SectionCard className="p-8 text-center text-slate-500 dark:text-slate-400 text-[13.5px]">
-                Cấu hình tham số ở cột bên trái và nhấn{' '}
-                <strong className="text-slate-900 dark:text-slate-100">Chạy Backtest Hybrid</strong>{' '}
-                để bắt đầu mô phỏng.
+            {(!btRes || btRes.empty) && !btLoading && btTableTab !== 'optimize' && (
+              <SectionCard className="p-7 text-center space-y-3">
+                <p className="text-slate-500 dark:text-slate-400 text-[13.5px]">
+                  Cấu hình tham số ở cột bên trái và nhấn{' '}
+                  <strong className="text-slate-900 dark:text-slate-100">Chạy Backtest Hybrid</strong>{' '}
+                  để mô phỏng, hoặc mở công cụ tìm bộ tham số bền vững ngoài mẫu.
+                </p>
+                <div className="flex items-center justify-center gap-2">
+                  <SecondaryButton onClick={() => setBtTableTab('optimize')}>
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    Mở Tối Ưu Tham Số (OOS)
+                  </SecondaryButton>
+                </div>
               </SectionCard>
+            )}
+
+            {(btTableTab === 'optimize' || (btRes && !btRes.empty)) && (
+              <div>
+                <SubTabs
+                  active={btTableTab}
+                  onChange={(id) => setBtTableTab(id as any)}
+                  tabs={[
+                    {
+                      id: 'trades',
+                      label: btRes && !btRes.empty ? `Sổ Lệnh Chi Tiết (${btRes.trades.length})` : 'Sổ Lệnh Chi Tiết',
+                      icon: <ListOrdered className="w-3.5 h-3.5" strokeWidth={2} />,
+                    },
+                    {
+                      id: 'closed',
+                      label: btRes && !btRes.empty ? `Deal Đã Đóng (${btRes.closed.length})` : 'Deal Đã Đóng',
+                      icon: <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={2} />,
+                    },
+                    {
+                      id: 'snapshots',
+                      label: btRes && !btRes.empty ? `Lịch Sử Tài Sản (${btRes.snapshots.length})` : 'Lịch Sử Tài Sản',
+                      icon: <LineChart className="w-3.5 h-3.5" strokeWidth={2} />,
+                    },
+                    {
+                      id: 'optimize',
+                      label: 'Tối Ưu Tham Số (OOS)',
+                      icon: <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={2} />,
+                    },
+                  ]}
+                />
+
+                {btTableTab === 'optimize' ? (
+                  <SectionCard className="p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                      <div>
+                        <h3 className="text-[14px] font-bold text-slate-900 dark:text-slate-100">
+                          Grid Search &amp; Kiểm Định Out-of-Sample
+                        </h3>
+                        <p className="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Quét tổ hợp trên dữ liệu chỉ báo tiền tính toán, tách nối tiếp In-Sample / Out-of-Sample để kiểm chứng độ bền vững.
+                        </p>
+                      </div>
+                      <div className="text-[12px] font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
+                        Tổ hợp:{' '}
+                        <span
+                          className={
+                            optComboCount > 64 || optComboCount === 0
+                              ? 'font-bold text-red-600 dark:text-red-400'
+                              : 'font-bold text-slate-900 dark:text-slate-100'
+                          }
+                        >
+                          {optComboCount} / 64
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      <div className="space-y-1.5">
+                        <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                          Cắt lỗ (%)
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[5, 7, 10, 12].map((v) => {
+                            const active = optSlList.includes(v);
+                            return (
+                              <button
+                                key={v}
+                                type="button"
+                                onClick={() => toggleNumOption(v, optSlList, setOptSlList)}
+                                className={`px-2.5 py-1 text-[12px] font-mono tabular-nums rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-sky-600 text-white border-sky-600'
+                                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                {v}%
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                          MA chặn thoát lệnh
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[10, 20, 50].map((v) => {
+                            const active = optMaList.includes(v);
+                            return (
+                              <button
+                                key={v}
+                                type="button"
+                                onClick={() => toggleNumOption(v, optMaList, setOptMaList)}
+                                className={`px-2.5 py-1 text-[12px] font-mono tabular-nums rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-sky-600 text-white border-sky-600'
+                                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                MA{v}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                          RS tối thiểu
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[65, 70, 80, 85].map((v) => {
+                            const active = optRsList.includes(v);
+                            return (
+                              <button
+                                key={v}
+                                type="button"
+                                onClick={() => toggleNumOption(v, optRsList, setOptRsList)}
+                                className={`px-2.5 py-1 text-[12px] font-mono tabular-nums rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-sky-600 text-white border-sky-600'
+                                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                RS ≥ {v}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                          Số mã tối đa
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[4, 5, 6, 8].map((v) => {
+                            const active = optMaxPosList.includes(v);
+                            return (
+                              <button
+                                key={v}
+                                type="button"
+                                onClick={() => toggleNumOption(v, optMaxPosList, setOptMaxPosList)}
+                                className={`px-2.5 py-1 text-[12px] font-mono tabular-nums rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-sky-600 text-white border-sky-600'
+                                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                {v} mã
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5 md:col-span-2">
+                        <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                          Phương pháp đi vốn
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(['equal', 'risk_pct', 'atr_risk'] as SizingMode[]).map((sm) => {
+                            const active = optSizingList.includes(sm);
+                            return (
+                              <button
+                                key={sm}
+                                type="button"
+                                onClick={() => toggleSizingOption(sm)}
+                                className={`px-2.5 py-1 text-[12px] font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                                  active
+                                    ? 'bg-sky-600 text-white border-sky-600'
+                                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                {SIZING_LABELS[sm]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end pt-3 border-t border-slate-100 dark:border-slate-800">
+                      <div className="sm:col-span-4">
+                        <FieldLabel label="Phân tách In-Sample / OOS">
+                          <select
+                            value={optInSamplePct}
+                            onChange={(e) => setOptInSamplePct(Number(e.target.value))}
+                            className={inputCls}
+                          >
+                            <option value={60}>60% In-Sample / 40% OOS</option>
+                            <option value={70}>70% In-Sample / 30% OOS</option>
+                            <option value={80}>80% In-Sample / 20% OOS</option>
+                          </select>
+                        </FieldLabel>
+                      </div>
+                      <div className="sm:col-span-4">
+                        <FieldLabel label="Mục tiêu xếp hạng (IS)">
+                          <select
+                            value={optObjective}
+                            onChange={(e) => setOptObjective(e.target.value as OptimizeObjective)}
+                            className={inputCls}
+                          >
+                            <option value="calmar">Calmar (CAGR / MaxDD)</option>
+                            <option value="cagr">CAGR / Năm</option>
+                            <option value="profit">% Tổng Lãi</option>
+                          </select>
+                        </FieldLabel>
+                      </div>
+                      <div className="sm:col-span-4">
+                        <PrimaryButton
+                          onClick={runGridOptimize}
+                          loading={optLoading}
+                          disabled={optComboCount < 1 || optComboCount > 64}
+                          className="w-full"
+                        >
+                          {!optLoading && <SlidersHorizontal className="w-3.5 h-3.5" />}
+                          Chạy Tối Ưu OOS
+                        </PrimaryButton>
+                      </div>
+                    </div>
+
+                    {optComboCount > 64 && (
+                      <div className="text-[12px] text-red-600 dark:text-red-400">
+                        Vượt quá giới hạn 64 tổ hợp cho mỗi lượt quét ({optComboCount} tổ hợp). Vui lòng bỏ bớt 1–2 giá trị tham số.
+                      </div>
+                    )}
+
+                    {optLoading && (
+                      <LoadingBar text="Đang tiền tính toán chỉ báo và quét lưới tham số In-Sample / Out-of-Sample..." />
+                    )}
+
+                    {optError && !optLoading && (
+                      <div className="px-3 py-2 rounded-lg text-[12.5px] border bg-red-50 dark:bg-red-950/35 border-red-200 dark:border-red-900/60 text-red-800 dark:text-red-200">
+                        {optError}
+                      </div>
+                    )}
+
+                    {optRes && !optLoading && optRes.results.length > 0 && (
+                      <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          <span>
+                            IS: {fmtIsoToDdMmYyyy(optRes.isStart)} – {fmtIsoToDdMmYyyy(optRes.isEnd)} ({optRes.isDays} phiên)
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            OOS: {fmtIsoToDdMmYyyy(optRes.oosStart)} – {fmtIsoToDdMmYyyy(optRes.oosEnd)} ({optRes.oosDays} phiên)
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{optRes.totalCombos} tổ hợp</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{(optRes.elapsedMs / 1000).toFixed(2)}s</span>
+                        </div>
+
+                        <div className="overflow-auto max-h-[440px]">
+                          <table className="w-full text-[12px] border-collapse">
+                            <thead className={tableHeadCls}>
+                              <tr className="text-left">
+                                <th className="py-2 px-1.5">#</th>
+                                <th className="py-2 px-1.5">Cấu Hình</th>
+                                <th className="py-2 px-1.5 text-right">IS Lãi</th>
+                                <th className="py-2 px-1.5 text-right">IS DD</th>
+                                <th className="py-2 px-1.5 text-right">IS Calmar</th>
+                                <th className="py-2 px-1.5 text-right">OOS Lãi</th>
+                                <th className="py-2 px-1.5 text-right">OOS DD</th>
+                                <th className="py-2 px-1.5 text-right">OOS WR</th>
+                                <th className="py-2 px-1.5">Kiểm Định</th>
+                                <th className="py-2 px-1.5 text-right">Thao Tác</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                              {optRes.results.map((r) => {
+                                const stabCls =
+                                  r.stability === 'Bền vững'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                    : r.stability === 'Nguy cơ quá khớp'
+                                    ? 'text-red-600 dark:text-red-400 font-semibold'
+                                    : r.stability === 'Trung bình'
+                                    ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                    : 'text-slate-500 dark:text-slate-400';
+                                return (
+                                  <tr key={r.rank} className={tableRowCls}>
+                                    <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-400">
+                                      {r.rank}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                      SL {r.params.stopLossPct}% · MA{r.params.maExit} · RS{r.params.minRs} · {r.params.maxPositions}M · {SIZING_LABELS[r.params.sizingMode]}
+                                    </td>
+                                    <td
+                                      className={`py-1.5 px-1.5 text-right font-mono tabular-nums ${colorSignedClass(
+                                        r.inSample.profitPct
+                                      )}`}
+                                    >
+                                      {fmtSigned(r.inSample.profitPct, 1, '%')}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                      {fmtNum(r.inSample.maxDd, 1)}%
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                                      {fmtNum(r.inSample.calmar, 2)}
+                                    </td>
+                                    <td
+                                      className={`py-1.5 px-1.5 text-right font-mono tabular-nums font-semibold ${colorSignedClass(
+                                        r.outOfSample.profitPct
+                                      )}`}
+                                    >
+                                      {fmtSigned(r.outOfSample.profitPct, 1, '%')}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                      {fmtNum(r.outOfSample.maxDd, 1)}%
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                      {fmtNum(r.outOfSample.winRate, 0)}% ({r.outOfSample.totalTrades})
+                                    </td>
+                                    <td className={`py-1.5 px-1.5 whitespace-nowrap ${stabCls}`}>
+                                      {r.stability}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleApplyOptimizeRow(r)}
+                                        className="px-2.5 py-1 text-[11.5px] font-semibold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 dark:hover:bg-sky-900/60 border border-sky-200 dark:border-sky-800/70 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                      >
+                                        Áp dụng
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </SectionCard>
+                ) : (
+                  btRes &&
+                  !btRes.empty && (
+                    <SectionCard className="p-2 overflow-auto max-h-[520px]">
+                      {btTableTab === 'trades' && (
+                        <table className="w-full text-[12.5px] border-collapse">
+                          <thead className={tableHeadCls}>
+                            <tr className="text-left">
+                              <th className="py-2 px-2">Ngày</th>
+                              <th className="py-2 px-2">Mã</th>
+                              <th className="py-2 px-2">Lệnh</th>
+                              <th className="py-2 px-2 text-right">Giá</th>
+                              <th className="py-2 px-2 text-right">KL (lô 100)</th>
+                              <th className="py-2 px-2 text-right">Lãi/Lỗ</th>
+                              <th className="py-2 px-2">Ghi chú</th>
+                              <th className="py-2 px-2">Lý do</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                            {btRes.trades.map((t: any, i: number) => (
+                              <tr key={i} className={tableRowCls}>
+                                <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
+                                  {t.date}
+                                </td>
+                                <td className="py-1.5 px-2 font-bold font-mono text-slate-900 dark:text-slate-100">
+                                  {t.symbol}
+                                </td>
+                                <td className={`py-1.5 px-2 ${colorStatusClass(t.side)}`}>
+                                  {t.side}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                  {fmtNum(t.price, 2)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtInt(t.qty)}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 text-right font-mono tabular-nums ${colorSignedClass(
+                                    t.pnl
+                                  )}`}
+                                >
+                                  {fmtSignedInt(t.pnl)}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-500 dark:text-slate-400">
+                                  {t.note}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
+                                  {t.reason}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+
+                      {btTableTab === 'closed' && (
+                        <table className="w-full text-[12.5px] border-collapse">
+                          <thead className={tableHeadCls}>
+                            <tr className="text-left">
+                              <th className="py-2 px-2">Mã</th>
+                              <th className="py-2 px-2">Ngày Mua</th>
+                              <th className="py-2 px-2">Ngày Bán</th>
+                              <th className="py-2 px-2 text-right">Giá Mua</th>
+                              <th className="py-2 px-2 text-right">Giá Bán</th>
+                              <th className="py-2 px-2 text-right">KL (lô 100)</th>
+                              <th className="py-2 px-2 text-right">Lãi/Lỗ</th>
+                              <th className="py-2 px-2 text-right">% Lãi/Lỗ</th>
+                              <th className="py-2 px-2">Lý do</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                            {btRes.closed.map((c: any, i: number) => (
+                              <tr key={i} className={tableRowCls}>
+                                <td className="py-1.5 px-2 font-bold font-mono text-slate-900 dark:text-slate-100">
+                                  {c.symbol}
+                                </td>
+                                <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
+                                  {fmtIsoToDdMmYyyy(c.buyDate)}
+                                </td>
+                                <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
+                                  {fmtIsoToDdMmYyyy(c.sellDate)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                  {fmtNum(c.buyPrice, 2)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                  {fmtNum(c.sellPrice, 2)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtInt(c.qty)}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 text-right font-mono tabular-nums ${colorSignedClass(
+                                    c.pnl
+                                  )}`}
+                                >
+                                  {fmtSignedInt(c.pnl)}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 text-right font-mono tabular-nums ${colorSignedClass(
+                                    c.pnlPct
+                                  )}`}
+                                >
+                                  {fmtSigned(c.pnlPct, 2, '%')}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
+                                  {c.reason}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+
+                      {btTableTab === 'snapshots' && (
+                        <table className="w-full text-[12.5px] border-collapse">
+                          <thead className={tableHeadCls}>
+                            <tr className="text-left">
+                              <th className="py-2 px-2">Ngày</th>
+                              <th className="py-2 px-2 text-right">Tổng NAV</th>
+                              <th className="py-2 px-2 text-right">Tiền Mặt</th>
+                              <th className="py-2 px-2 text-right">Tiền Chờ Về</th>
+                              <th className="py-2 px-2 text-right">Giá Trị CP</th>
+                              <th className="py-2 px-2 text-right">Risk Score</th>
+                              <th className="py-2 px-2 text-right">% &gt; MA200</th>
+                              <th className="py-2 px-2">Danh Mục Nắm Giữ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                            {btRes.snapshots.map((s: any, i: number) => (
+                              <tr key={i} className={tableRowCls}>
+                                <td className="py-1.5 px-2 font-mono text-slate-500 dark:text-slate-400">
+                                  {s.date}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                                  {fmtInt(s.totalNav)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtInt(s.cash)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtInt(s.pendingCash)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtInt(s.stockVal)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtNum(s.riskScore, 1)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fmtNum(s.pctAboveMa200, 1)}%
+                                </td>
+                                <td className="py-1.5 px-2 font-mono text-slate-600 dark:text-slate-300">
+                                  {s.holdings || '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </SectionCard>
+                  )
+                )}
+              </div>
             )}
           </div>
         </div>

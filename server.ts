@@ -40,12 +40,20 @@ import {
   formatDdMm,
   formatDdMmYyyy,
   getTargetExposureFromRisk,
+  prepareBacktestContext,
   rollingMean,
-  runHybridBacktest,
+  runHybridBacktestPrepared,
   runMinerviniScreener,
+  type BacktestExecutionMode,
+  type BacktestOptimizeObjective,
+  type BacktestOptimizeSpec,
   type BacktestParams,
+  type BacktestPreparedContext,
+  type BacktestSizingMode,
+  type BacktestTrailingMode,
   type FtdState,
 } from './server/quantEngine.ts';
+import { runBacktestGridOptimizeParallel } from './server/backtestParallel.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -273,6 +281,7 @@ app.get('/api/stocks', async (req, res) => {
 
 app.post('/api/cache/clear', (_req, res) => {
   clearAllCaches();
+  BACKTEST_CTX_CACHE.clear();
   res.json({ ok: true });
 });
 
@@ -3091,87 +3100,227 @@ app.post('/api/portfolio/evaluate', async (req, res) => {
   }
 });
 
-// 5.2 HYBRID BACKTEST
+// 5.2 HYBRID BACKTEST & GRID OPTIMIZER (OUT-OF-SAMPLE)
+function buildBacktestParamsFromBody(
+  b: Record<string, any>,
+  targetSyms: string[],
+  startDate: string,
+  endDate: string
+): BacktestParams {
+  const execRaw = String(b.executionMode ?? 'next_open');
+  const execution_mode: BacktestExecutionMode = execRaw === 'same_close' ? 'same_close' : 'next_open';
+
+  const sizingRaw = String(b.sizingMode ?? 'equal');
+  const sizing_mode: BacktestSizingMode =
+    sizingRaw === 'risk_pct' || sizingRaw === 'atr_risk' ? sizingRaw : 'equal';
+
+  const trailModeRaw = String(b.trailingMode ?? 'pct');
+  const trailing_mode: BacktestTrailingMode = trailModeRaw === 'atr' ? 'atr' : 'pct';
+  const rawTrailVal = Number(b.trailingValue ?? (trailing_mode === 'atr' ? 2.5 : 8.0));
+  const trailing_value = trailing_mode === 'atr' ? rawTrailVal : rawTrailVal / 100;
+
+  return {
+    symbols: targetSyms,
+    initial_capital: Number(b.initialCapital ?? 1_000_000_000),
+    fee_rate: Number(b.feePct ?? 0.15) / 100,
+    sell_tax_rate: Number(b.sellTaxPct ?? 0.1) / 100,
+    slippage_rate: Number(b.slippagePct ?? 0.1) / 100,
+    check_price_limits: Boolean(b.checkPriceLimits ?? true),
+    execution_mode,
+    sizing_mode,
+    risk_per_trade_pct: Number(b.riskPerTradePct ?? 1.5) / 100,
+    atr_stop_mult: Number(b.atrStopMult ?? 2.0),
+    use_breakeven: Boolean(b.useBreakeven ?? false),
+    breakeven_trigger_pct: Number(b.breakevenTriggerPct ?? 8.0) / 100,
+    use_trailing_stop: Boolean(b.useTrailingStop ?? false),
+    trailing_mode,
+    trailing_value,
+    partial_tp_ratio: Number(b.partialTpPct ?? 50) / 100,
+    t_plus: Number(b.tPlus ?? 2.5),
+    max_positions: Number(b.maxPositions ?? 5),
+    max_per_sector: Number(b.maxPerSector ?? 2),
+    stop_loss: Number(b.stopLossPct ?? 7.0) / 100,
+    ma_exit: Number(b.maExit ?? 20),
+    start_date: startDate,
+    end_date: endDate,
+    entry_mode: Number(b.entryMode ?? 1),
+    min_rs: Number(b.minRs ?? 70),
+    max_pivot_pct: Number(b.maxPivotPct ?? 5.0),
+    vol_mult: Number(b.volMult ?? 1.2),
+    min_vol: Number(b.minVol ?? 1_000_000),
+    filter_top_sectors: Boolean(b.filterTopSectors ?? false),
+    top_sectors: Number(b.topSectors ?? 5),
+    use_take_profit: Boolean(b.useTakeProfit ?? false),
+    take_profit: Number(b.takeProfitPct ?? 25.0) / 100,
+    use_power_play: Boolean(b.usePowerPlay ?? true),
+    use_dd_shield: Boolean(b.useDdShield ?? true),
+    w_dd: Number(b.wDd ?? 1.0),
+    w_stall: Number(b.wStall ?? 0.7),
+    dd_cancel_pct: Number(b.ddCancelPct ?? 5.0),
+    t_low: Number(b.tLow ?? 3),
+    t_med: Number(b.tMed ?? 5),
+    t_high: Number(b.tHigh ?? 7),
+    t_crit: Number(b.tCrit ?? 9),
+    use_top_climax: Boolean(b.useTopClimax ?? true),
+    climax_breadth_thresh: Number(b.climaxBreadthThresh ?? 80.0),
+    use_bottom_fishing: Boolean(b.useBottomFishing ?? true),
+    panic_ma200_thresh: Number(b.panicMa200Thresh ?? 20.0),
+    panic_bot52_thresh: Number(b.panicBot52Thresh ?? 70.0),
+  };
+}
+
+interface CachedBacktestContextEntry {
+  ctx: BacktestPreparedContext;
+  targetSyms: string[];
+  fetchedAt: number;
+}
+
+const BACKTEST_CTX_CACHE = new Map<string, CachedBacktestContextEntry>();
+const BACKTEST_CTX_CACHE_MAX = 4;
+const BACKTEST_CTX_CACHE_TTL_MS = 3 * 60 * 1000;
+
+async function getOrPrepareBacktestContext(
+  industry: string,
+  startDate: string,
+  endDate: string,
+  forceRefresh = false
+): Promise<{ ctx: BacktestPreparedContext; targetSyms: string[]; cacheHit: boolean }> {
+  const key = `${industry}|${startDate}|${endDate}`;
+  const now = Date.now();
+
+  if (!forceRefresh) {
+    const existing = BACKTEST_CTX_CACHE.get(key);
+    if (existing && now - existing.fetchedAt < BACKTEST_CTX_CACHE_TTL_MS) {
+      // Refresh LRU recency
+      BACKTEST_CTX_CACHE.delete(key);
+      BACKTEST_CTX_CACHE.set(key, existing);
+      return { ctx: existing.ctx, targetSyms: existing.targetSyms, cacheHit: true };
+    }
+  }
+
+  const { rawBt, targetSyms, industryMap, pennySet } = await loadBacktestDataset(
+    industry,
+    startDate,
+    endDate
+  );
+  const ctx = prepareBacktestContext(rawBt, industryMap, pennySet);
+
+  BACKTEST_CTX_CACHE.set(key, { ctx, targetSyms, fetchedAt: now });
+  while (BACKTEST_CTX_CACHE.size > BACKTEST_CTX_CACHE_MAX) {
+    const oldestKey = BACKTEST_CTX_CACHE.keys().next().value;
+    if (oldestKey !== undefined) BACKTEST_CTX_CACHE.delete(oldestKey);
+    else break;
+  }
+
+  return { ctx, targetSyms, cacheHit: false };
+}
+
+async function loadBacktestDataset(industry: string, startDate: string, endDate: string) {
+  const catalog = await fetchFullStockCatalog();
+  const industryMap = buildIndustryMapFromCatalog(catalog.stocks);
+  const pennySet = new Set(
+    Object.values(catalog.stocks)
+      .filter((m) => m.isPenny)
+      .map((m) => m.symbol)
+  );
+  const rawTarget = selectCatalogSymbols(catalog.stocks, {
+    exchange: 'HOSE',
+    industry,
+    excludePenny: industry === 'Tất cả ngành',
+  });
+  const rawHose = selectCatalogSymbols(catalog.stocks, {
+    exchange: 'HOSE',
+    industry: 'Tất cả ngành',
+    excludePenny: true,
+  });
+  const [targetSyms, allHose] = await Promise.all([
+    resolveLiquidUniverse(rawTarget, 'HOSE', endDate, 240),
+    resolveLiquidUniverse(rawHose, 'HOSE', endDate, 240),
+  ]);
+  const fetchSyms = [...new Set([...allHose, ...targetSyms, 'VNINDEX'])].sort();
+  const rawBt = await fetchBatchOhlcvSsi(
+    fetchSyms,
+    addDaysToDateStr(startDate, -450),
+    endDate,
+    'D'
+  );
+  return { rawBt, targetSyms, industryMap, pennySet };
+}
+
 app.post('/api/backtest', async (req, res) => {
   try {
     const b = req.body || {};
     const industry = String(b.industry || 'Tất cả ngành');
     const startDate = String(b.startDate || '2024-10-17');
     const endDate = String(b.endDate || vnTodayStr());
+    const forceRefresh = Boolean(b.refresh);
 
-    const catalog = await fetchFullStockCatalog();
-    const industryMap = buildIndustryMapFromCatalog(catalog.stocks);
-    const pennySet = new Set(
-      Object.values(catalog.stocks)
-        .filter((m) => m.isPenny)
-        .map((m) => m.symbol)
-    );
-    const rawTarget = selectCatalogSymbols(catalog.stocks, {
-      exchange: 'HOSE',
+    const { ctx, targetSyms } = await getOrPrepareBacktestContext(
       industry,
-      excludePenny: industry === 'Tất cả ngành',
-    });
-    const rawHose = selectCatalogSymbols(catalog.stocks, {
-      exchange: 'HOSE',
-      industry: 'Tất cả ngành',
-      excludePenny: true,
-    });
-    const [targetSyms, allHose] = await Promise.all([
-      resolveLiquidUniverse(rawTarget, 'HOSE', endDate, 240),
-      resolveLiquidUniverse(rawHose, 'HOSE', endDate, 240),
-    ]);
-    const fetchSyms = [...new Set([...allHose, ...targetSyms, 'VNINDEX'])].sort();
-
-    const rawBt = await fetchBatchOhlcvSsi(
-      fetchSyms,
-      addDaysToDateStr(startDate, -450),
+      startDate,
       endDate,
-      'D'
+      forceRefresh
     );
+    const params = buildBacktestParamsFromBody(b, targetSyms, startDate, endDate);
 
-    const params: BacktestParams = {
-      symbols: targetSyms,
-      initial_capital: Number(b.initialCapital ?? 1_000_000_000),
-      fee_rate: Number(b.feePct ?? 0.15) / 100,
-      t_plus: Number(b.tPlus ?? 2.5),
-      max_positions: Number(b.maxPositions ?? 5),
-      max_per_sector: Number(b.maxPerSector ?? 2),
-      stop_loss: Number(b.stopLossPct ?? 7.0) / 100,
-      ma_exit: Number(b.maExit ?? 20),
-      start_date: startDate,
-      end_date: endDate,
-      entry_mode: Number(b.entryMode ?? 1),
-      min_rs: Number(b.minRs ?? 70),
-      max_pivot_pct: Number(b.maxPivotPct ?? 5.0),
-      vol_mult: Number(b.volMult ?? 1.2),
-      min_vol: Number(b.minVol ?? 1_000_000),
-      filter_top_sectors: Boolean(b.filterTopSectors ?? false),
-      top_sectors: Number(b.topSectors ?? 5),
-      use_take_profit: Boolean(b.useTakeProfit ?? false),
-      take_profit: Number(b.takeProfitPct ?? 25.0) / 100,
-      use_power_play: Boolean(b.usePowerPlay ?? true),
-      use_dd_shield: Boolean(b.useDdShield ?? true),
-      w_dd: Number(b.wDd ?? 1.0),
-      w_stall: Number(b.wStall ?? 0.7),
-      dd_cancel_pct: Number(b.ddCancelPct ?? 5.0),
-      t_low: 3,
-      t_med: 5,
-      t_high: 7,
-      t_crit: 9,
-      use_top_climax: Boolean(b.useTopClimax ?? true),
-      climax_breadth_thresh: Number(b.climaxBreadthThresh ?? 80.0),
-      use_bottom_fishing: Boolean(b.useBottomFishing ?? true),
-      panic_ma200_thresh: Number(b.panicMa200Thresh ?? 20.0),
-      panic_bot52_thresh: Number(b.panicBot52Thresh ?? 70.0),
-    };
-
-    const result = runHybridBacktest(rawBt, params, industryMap, pennySet);
+    const result = runHybridBacktestPrepared(ctx, params, { includeHistory: true });
     if (!result) {
       return res.json({ empty: true });
     }
     res.json({ empty: false, ...result });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Backtest error' });
+  }
+});
+
+app.post('/api/backtest/optimize', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const industry = String(b.industry || 'Tất cả ngành');
+    const startDate = String(b.startDate || '2024-10-17');
+    const endDate = String(b.endDate || vnTodayStr());
+    const forceRefresh = Boolean(b.refresh);
+
+    const { ctx, targetSyms } = await getOrPrepareBacktestContext(
+      industry,
+      startDate,
+      endDate,
+      forceRefresh
+    );
+    const baseParams = buildBacktestParamsFromBody(b, targetSyms, startDate, endDate);
+
+    const opt = b.optimize || {};
+    const parseNumList = (arr: unknown): number[] | undefined => {
+      if (!Array.isArray(arr)) return undefined;
+      const clean = arr.map(Number).filter((x) => Number.isFinite(x) && x > 0);
+      return clean.length ? [...new Set(clean)] : undefined;
+    };
+    const parseSizingList = (arr: unknown): BacktestSizingMode[] | undefined => {
+      if (!Array.isArray(arr)) return undefined;
+      const clean = arr.filter(
+        (x): x is BacktestSizingMode => x === 'equal' || x === 'risk_pct' || x === 'atr_risk'
+      );
+      return clean.length ? [...new Set(clean)] : undefined;
+    };
+    const objRaw = String(opt.objective || 'calmar');
+    const objective: BacktestOptimizeObjective =
+      objRaw === 'cagr' || objRaw === 'profit' ? objRaw : 'calmar';
+
+    const spec: BacktestOptimizeSpec = {
+      inSamplePct: Number(opt.inSamplePct ?? 70),
+      objective,
+      stopLossList: parseNumList(opt.stopLossList),
+      maExitList: parseNumList(opt.maExitList),
+      minRsList: parseNumList(opt.minRsList),
+      maxPositionsList: parseNumList(opt.maxPositionsList),
+      sizingModeList: parseSizingList(opt.sizingModeList),
+      maxCombos: Math.min(64, Math.max(1, Number(opt.maxCombos ?? 64))),
+    };
+
+    const optRes = await runBacktestGridOptimizeParallel(ctx, baseParams, spec);
+    res.json(optRes);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Backtest optimize error' });
   }
 });
 
